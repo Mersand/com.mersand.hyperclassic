@@ -104,12 +104,16 @@ AOSP split shade 分栏布局在手机上无法启用。本模块把 AOSP 的 sp
 ### 调整
 
 - **玻璃区域**：每个区域独立开关
-- **控制中心样式**：三选一
-- **弹出通知**：HUN 玻璃跟随、顶部留白
-- **调试工具**：发送测试通知、几何探针、视图树 dump
+- **控制中心样式**：三选一（「经典二合一」即 split shade，属实验性功能）
+- **弹出通知**：通知权限检测
+- **调试工具**：发送测试 HUN、发送测试 Toast
 
 所有改动都需要**重启 SystemUI** 才会生效（hook 在安装期决定）。
 右上角「重启」按钮可直接完成。
+
+> **HUN 的两项修复已常驻化**：横滑时玻璃背景跟随卡片、横屏顶部留白补状态栏高度，
+> 这两项现在是无条件生效的稳定修复，不再暴露开关，
+> 避免误设 `debug.*` 属性后忘记改回导致修复悄悄失效。
 
 ---
 
@@ -179,11 +183,18 @@ hyperclassic/
 ├── docs/                               技术文档
 │   ├── LSPOSED_REPO_SUBMISSION.md      上架 LSPosed 仓库指南
 │   ├── ISLAND_RELOCATION_RESEARCH_*.md 超级岛位置研究
-│   ├── RELEASE_v2.1.2_*.md              v2.1.2 发布说明（当前版本）
+│   ├── RELEASE_v2.2.0_*.md              v2.2.0 发布说明（当前版本）
+│   ├── FIXED_20261202_QS_TILE_ICON_COLOR.md  QS 磁贴染色完整实录
+│   ├── FIXED_20261201_QS_TRAY_AND_PAD.md     托盘与 pad 修复
+│   ├── RESEARCH_20261201_VOLUME_SLIDER_GLASS.md  音量滑块玻璃研究
+│   ├── INVESTIGATION_20261129_EXPANSION_HEIGHT_AND_PAD.md
+│   ├── CODE_REVIEW_20261201_REMADE.md  代码复审
+│   ├── RELEASE_v2.1.2_*.md              v2.1.2 发布说明
 │   ├── RELEASE_v2.1.1_*.md              v2.1.1 发布说明
 │   ├── RELEASE_v2.1.0_*.md              v2.1.0 发布说明
 │   └── CREDENTIALS.md                  凭据管理
-├── SUMMARY                             LSPosed 仓库首页简介
+├── CHANGELOG.md                         版本更新日志
+├── SUMMARY                              LSPosed 仓库首页简介
 └── build.gradle.kts
 ```
 
@@ -222,12 +233,15 @@ am broadcast -a io.github.mersand.hyperclassic.TEST_HUN_BURST \
   -n io.github.mersand.hyperclassic/.TestReceiver --ei count 3
 ```
 
-探针开关：
+探针开关（v2.2.0 起 UI 已移除，只能用属性手动开启）：
 
 ```bash
 setprop debug.hyperclassic.probe_hun 1        # 几何探针
 setprop debug.hyperclassic.probe_hun_dump 1   # 视图树 dump
 ```
+
+> HUN 的两项**修复**（横滑玻璃跟随、顶部留白）自 v2.2.0 起已常驻化，
+> 对应属性 `hun_fix` / `hun_pad_mode` 已废弃，设置也不再影响行为。
 
 ---
 
@@ -248,7 +262,9 @@ setprop debug.hyperclassic.probe_hun_dump 1   # 视图树 dump
 完整流程与踩坑记录见 [docs/LSPOSED_REPO_SUBMISSION.md](docs/LSPOSED_REPO_SUBMISSION.md)。
 
 - **Package**: `io.github.mersand.hyperclassic`
-- **Release tag 格式**：`[versionCode]-[versionName]`，例如 `20102-2.1.2`
+- **当前版本**：`2.2.0`（versionCode `20200`）
+- **Release tag 格式**：`[versionCode]-[versionName]`，例如 `20200-2.2.0`
+- **更新日志**：[CHANGELOG.md](CHANGELOG.md)
 
 ---
 
