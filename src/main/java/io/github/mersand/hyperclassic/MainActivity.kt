@@ -13,6 +13,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +39,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -119,9 +127,71 @@ private fun AppRoot(activity: ComponentActivity, gate: Compat.Result) {
         }
     ) { innerPadding ->
         Box(Modifier.fillMaxSize().padding(innerPadding)) {
-            when (tab) {
-                Tab.HOME -> HomePage(activity, gate)
-                Tab.TUNING -> SettingsPage(activity, gate)
+            // ★ v416：加页面切换过渡动画。
+            //
+            //  【为什么用 AnimatedContent】
+            //    when(tab) 直接切换是瞬变的，两页内容高度差异又大
+            //    （首页短、调整页长），硬切会有明显的「跳一下」观感。
+            //
+            //  【动画设计】
+            //    · 同时做淡入淡出 + 轻微横向位移，方向跟随 Tab 索引
+            //      （首页→调整 从右侧进，调整→首页 从左侧进），
+            //      给用户「在导航栏上往左/往右翻页」的直觉。
+            //    · 位移只有 1/8 屏宽，很轻，不会像整页滑动那样拖沓。
+            //    · 时长 220ms，比系统默认 300ms 更利落。
+            //    · 用 fadeIn/fadeOut + slideInHorizontally/slideOutHorizontally，
+            //      这两个都是 Compose 内置的基础动画，无额外依赖。
+            //
+            //  【注意】transitionSpec 里 targetState/initialState 都是 Tab 枚举，
+            //    用 ordinal 比较即可判断方向。
+            AnimatedContent(
+                targetState = tab,
+                transitionSpec = {
+                    // ★ v417：修「首页→调整明显迟滞，反过来正常」。
+                    //
+                    //  【原因】AnimatedContent 默认会给 ContentTransform 挂一个
+                    //    SizeTransform，在整个过渡期对【容器尺寸】做动画：
+                    //      首页内容短（约 1 屏）→ 调整页很长（约 3 屏）
+                    //    从短扩到长时，每一帧都要按「中间尺寸」重新测量 / 布局整页，
+                    //    而调整页挂着 ClockGlassTuningSection 这类较重子树
+                    //    （还带若干 SliderPreference），测量成本很高 → 迟滞。
+                    //    反方向（长→短）收缩时测量量小得多，所以「反过来正常」。
+                    //
+                    //  【修法】显式 `using SizeTransform(...)` 并把
+                    //    sizeAnimationSpec 压成 tween(0)：
+                    //    尺寸在过渡的第一帧就直接到终态，不再逐帧测量。
+                    //    同时 clip = false，避免动画期间被中间尺寸裁切。
+                    //
+                    //  注意：本项目的 Compose 版本（animation 1.12.0）
+                    //    没有 AnimatedContent(sizeTransform = ...) 这个参数，
+                    //    只能在 ContentTransform 上用 using 指定，写成
+                    //    `sizeTransform = null` 会编译报错。
+                    val forward = targetState.ordinal > initialState.ordinal
+                    val dir = if (forward) 1 else -1
+                    val duration = 220
+                    (
+                        fadeIn(animationSpec = tween(duration)) +
+                            slideInHorizontally(
+                                animationSpec = tween(duration),
+                                initialOffsetX = { full -> dir * full / 8 }
+                            )
+                    ) togetherWith (
+                        fadeOut(animationSpec = tween(duration)) +
+                            slideOutHorizontally(
+                                animationSpec = tween(duration),
+                                targetOffsetX = { full -> -dir * full / 8 }
+                            )
+                    ) using androidx.compose.animation.SizeTransform(
+                        clip = false,
+                        sizeAnimationSpec = { _, _ -> tween(0) }
+                    )
+                },
+                label = "page"
+            ) { t ->
+                when (t) {
+                    Tab.HOME -> HomePage(activity, gate)
+                    Tab.TUNING -> SettingsPage(activity, gate)
+                }
             }
         }
     }
@@ -287,11 +357,9 @@ private fun SettingsPage(activity: ComponentActivity, gate: Compat.Result) {
     var regionStates by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var reloadKey by remember { mutableStateOf(0) }
 
-    // HUN 探针开关
-    var probeHunOn by remember { mutableStateOf(false) }
-    var probeHunDumpOn by remember { mutableStateOf(false) }
-    var hunFixOn by remember { mutableStateOf(true) }
-    var hunPadMode by remember { mutableStateOf(true) }
+    // ★ v416：HUN 的两个修复已常驻化（不再受 prop 控制），
+    //   对应的 UI 开关已移除，这里也不再需要读取它们的本地状态。
+    //   探针开关的 UI 也一并移除（缺省关闭，符合预期）。
 
     // 通知权限
     var notifOk by remember { mutableStateOf(notifUsable(ctx)) }
@@ -330,18 +398,7 @@ private fun SettingsPage(activity: ComponentActivity, gate: Compat.Result) {
                 r.key to ConfigStore.isRegionOn(ctx, r.key, r.defOn)
             }
         }
-        val props = withContext(Dispatchers.IO) {
-            listOf(
-                "1" == RootShell.getProp("debug.hyperclassic.probe_hun"),
-                "1" == RootShell.getProp("debug.hyperclassic.probe_hun_dump"),
-                RootShell.getProp("debug.hyperclassic.hun_fix") != "0",
-                RootShell.getProp("debug.hyperclassic.hun_pad_mode") != "0"
-            )
-        }
-        probeHunOn = props[0]
-        probeHunDumpOn = props[1]
-        hunFixOn = props[2]
-        hunPadMode = props[3]
+        // ★ v416：HUN 修复已常驻化，不再需要读取 prop 状态
         ccMode = ConfigStore.getCcMode(ctx)
         notifOk = notifUsable(ctx)
     }
@@ -401,7 +458,22 @@ private fun SettingsPage(activity: ComponentActivity, gate: Compat.Result) {
         }
 
         // ---------------- 控制中心样式 ----------------
+        // ★ v416：按主人要求补一句实验性说明。
+        //
+        //  「经典二合一」= Split Shade（横屏左右分栏：左通知 / 右控制中心）。
+        //  它依赖 L0~L4 五层 hook（SplitForceFlag / SplitShadeActivation /
+        //  SplitScrollBridge / StackViewGuard / SplitTopAlignBridge），
+        //  都是对 SystemUI 内部实现做的强行改写，官方一改版就可能失效，
+        //  所以标注为实验性功能。
         SmallTitle("控制中心样式")
+        Text(
+            "⚠️ 「经典二合一」（Split Shade）属于实验性功能：" +
+            "它通过改写 SystemUI 内部布局实现横屏左右分栏，" +
+            "系统更新后可能失效或出现布局异常。",
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+        )
         CardGroup {
             val modes = listOf(
                 ConfigStore.CC_MODE_FOLLOW to "跟随系统",
@@ -433,6 +505,16 @@ private fun SettingsPage(activity: ComponentActivity, gate: Compat.Result) {
         }
 
         // ---------------- 弹出通知（HUN） ----------------
+        // ★ v416：按主人要求精简 —— 只保留「通知权限检测」一个开关。
+        //
+        //  【删掉的 UI 与代码里的实际状态】
+        //    · HUN 玻璃跟随（v355）  → prop: debug.hyperclassic.hun_fix
+        //    · HUN 顶部留白（v356）  → prop: debug.hyperclassic.hun_pad_mode
+        //    这两个是【稳定功能修复】，HunProbe 里缺省为「开启」
+        //    （见 HunProbe 注释：设备重启后 debug.* 全部丢失，
+        //      若缺省关闭这些修复会集体失效）。
+        //    所以删掉 UI 不会让功能消失，它们会一直保持开启。
+        //    以后要临时关掉可用 setprop debug.hyperclassic.hun_fix 0。
         SmallTitle("弹出通知")
 
         if (!notifOk) {
@@ -475,49 +557,16 @@ private fun SettingsPage(activity: ComponentActivity, gate: Compat.Result) {
                     }
                 }
             )
-            ThinDivider(Modifier.padding(horizontal = 16.dp))
-
-            // ★ v355：HUN 横滑修复
-            SwitchPreference(
-                title = "HUN 玻璃跟随（v355）",
-                summary = "横滑清除时玻璃背景跟随卡片移动，状态栏图标不再反向偏移",
-                checked = hunFixOn,
-                onCheckedChange = { v ->
-                    hunFixOn = v
-                    Thread {
-                        val ok = RootShell.setProp(
-                            "debug.hyperclassic.hun_fix",
-                            if (v) "1" else "0"
-                        )
-                        activity.runOnUiThread {
-                            RootShell.toast(activity, if (ok) "重启 SystemUI 生效" else "写入失败")
-                        }
-                    }.start()
-                }
-            )
-            ThinDivider(Modifier.padding(horizontal = 16.dp))
-
-            // ★ v356：HUN 顶部留白
-            SwitchPreference(
-                title = "HUN 顶部留白（v356）",
-                summary = "横屏弹出通知不再压住状态栏，自动补上状态栏高度",
-                checked = hunPadMode,
-                onCheckedChange = { v ->
-                    hunPadMode = v
-                    Thread {
-                        val ok = RootShell.setProp(
-                            "debug.hyperclassic.hun_pad_mode",
-                            if (v) "1" else "0"
-                        )
-                        activity.runOnUiThread {
-                            RootShell.toast(activity, if (ok) "重启 SystemUI 生效" else "写入失败")
-                        }
-                    }.start()
-                }
-            )
         }
 
         // ---------------- 调试工具 ----------------
+        // ★ v416：按主人要求精简 —— 只保留「发送测试 HUN」与「发送测试 Toast」。
+        //
+        //  【删掉的 UI 与代码里的实际状态】
+        //    · 清除测试 HUN   → HunProbe.cancelTestHuns（Java 侧仍保留，可复用于调试）
+        //    · HUN 几何探针   → prop: debug.hyperclassic.probe_hun（缺省关闭，符合预期）
+        //    · HUN 详细 dump  → prop: debug.hyperclassic.probe_hun_dump（缺省关闭）
+        //    探针类开关删掉 UI 后保持缺省关闭，不会刷 logcat，正合需要。
         SmallTitle("调试工具")
         CardGroup {
             SwitchPreference(
@@ -545,54 +594,11 @@ private fun SettingsPage(activity: ComponentActivity, gate: Compat.Result) {
             ThinDivider(Modifier.padding(horizontal = 16.dp))
 
             SwitchPreference(
-                title = "清除测试 HUN",
-                summary = "取消所有由本模块发送的测试通知",
+                title = "发送测试 Toast",
+                summary = "弹一条系统 Toast，用于检查玻璃背景",
                 checked = false,
                 onCheckedChange = { _ ->
-                    Thread {
-                        HunProbe.cancelTestHuns(activity)
-                        activity.runOnUiThread {
-                            RootShell.toast(activity, "已清除测试通知")
-                        }
-                    }.start()
-                }
-            )
-            ThinDivider(Modifier.padding(horizontal = 16.dp))
-
-            SwitchPreference(
-                title = "HUN 几何探针",
-                summary = "logcat 打印 HUN 行与玻璃层的几何值",
-                checked = probeHunOn,
-                onCheckedChange = { v ->
-                    probeHunOn = v
-                    Thread {
-                        val ok = RootShell.setProp(
-                            "debug.hyperclassic.probe_hun",
-                            if (v) "1" else "0"
-                        )
-                        activity.runOnUiThread {
-                            RootShell.toast(activity, if (ok) "已设置，无需重启" else "写入失败")
-                        }
-                    }.start()
-                }
-            )
-            ThinDivider(Modifier.padding(horizontal = 16.dp))
-
-            SwitchPreference(
-                title = "HUN 详细 dump",
-                summary = "额外打印整棵视图树",
-                checked = probeHunDumpOn,
-                onCheckedChange = { v ->
-                    probeHunDumpOn = v
-                    Thread {
-                        val ok = RootShell.setProp(
-                            "debug.hyperclassic.probe_hun_dump",
-                            if (v) "1" else "0"
-                        )
-                        activity.runOnUiThread {
-                            RootShell.toast(activity, if (ok) "已设置，无需重启" else "写入失败")
-                        }
-                    }.start()
+                    RootShell.toast(activity, "HC 测试 Toast：检查玻璃背景")
                 }
             )
         }
@@ -629,10 +635,22 @@ private fun SettingsPage(activity: ComponentActivity, gate: Compat.Result) {
 /** 把一组 preference 包成圆角卡片。 */
 @Composable
 private fun CardGroup(content: @Composable () -> Unit) {
+    // ★ v417：给卡片加 clip，修「点按反馈在圆角处没有对齐背景」。
+    //
+    //  【原因】原来只用了
+    //      .background(color, RoundedCornerShape(20.dp))
+    //    但 background 只是【按圆角绘制一块底板】，它不会裁剪子内容。
+    //    子项（SwitchPreference）的点击波纹是矩形，画到圆角外面就露出来了。
+    //
+    //  【修法】在 background 之后补一个 clip(同形状)：
+    //    顺序很重要 —— 先 clip 再 background 会把底板也裁掉一部分视觉；
+    //    这里保持「先 background 后 clip」，让底板圆角完整，
+    //    同时把子内容的绘制范围（含波纹）裁进同一个圆角里。
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(MiuixTheme.colorScheme.surfaceContainer, RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(20.dp))
             .padding(vertical = 4.dp)
     ) {
         content()

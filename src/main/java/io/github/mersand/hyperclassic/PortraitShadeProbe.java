@@ -173,6 +173,13 @@ final class PortraitShadeProbe {
                             if (runtime()) {
                                 sample(chain.getThisObject());
                             }
+                            // ★★★ v368：竖屏「通知行卡在旧位置」纠正 ★★★
+                            // 主人纠正：161 是 QS 完全隐藏时的合法位置，
+                            // 真正问题是 updateTopPadding 值相等就跳过重排，
+                            // 导致通知行停在紧凑态位置而 QS 已经是完整态。
+                            if (refreshRuntime()) {
+                                refreshPortraitStack(chain.getThisObject());
+                            }
                         } catch (Throwable t) {
                             error(t);
                         }
@@ -380,8 +387,27 @@ final class PortraitShadeProbe {
         if (amb == null) return;
 
         // ---- 门控 3：面板必须展开（否则测的是收起态，无意义）----
+        // ★ v385：放宽 —— 主人的异常态是「QS 托盘大但磁贴紧凑」，
+        //   此时 shadeExpanded 可能为 false（面板收起）而 QS 仍在，
+        //   原门控会把这类现场整帧丢弃。改为「展开 或 QS 展开度异常」都采。
         boolean shadeExpanded = aShadeExpanded.getBoolean(amb);
-        if (!shadeExpanded) return;
+        if (!shadeExpanded) {
+            // 收起态只在 QS 展开度与 eh 矛盾时采（真正的异常）
+            try {
+                int eh2 = qsExpandHeight(self);
+                String qf2 = qsFracStr(self);
+                float qfv = -1f;
+                try {
+                    qfv = Float.parseFloat(qf2);
+                } catch (Throwable ignored) {
+                }
+                boolean contradictory = qfv >= 0f && qfv < 0.5f
+                        && eh2 > 0 && eh2 > aStackY.getFloat(amb) + 100f;
+                if (!contradictory) return;
+            } catch (Throwable t) {
+                return;
+            }
+        }
 // 限流：500ms 一条，避免刷爆
         long now = SystemClock.uptimeMillis();
         if (now - lastLog < 500) return;
@@ -454,7 +480,7 @@ final class PortraitShadeProbe {
         }
 
         int n = logs++;
-        StringBuilder sb = new StringBuilder(200);
+        StringBuilder sb = new StringBuilder(240);
         sb.append("portraitGeom")
                 .append(" pad=").append(topPadding)
                 .append(" stackY=").append((int) stackY)
@@ -464,6 +490,7 @@ final class PortraitShadeProbe {
                 .append("/ty").append((int) nsslTY)
                 .append(" vpad=").append(vpadTop)
                 .append(" qsH=").append(qsExpandH)
+                .append(" qsFrac=").append(qsFracStr(self))
                 .append(" trayBot=").append(trayBottom)
                 .append(" slider=").append(sliderTop)
                 .append(" row1=(").append(row1LayoutTop).append("+")
@@ -477,6 +504,38 @@ final class PortraitShadeProbe {
             android.util.Log.i(TAG, sb.toString());
         }
     }
+    /**
+     * ★ v375：读取 NSSL.mQsExpansionFraction —— 「磁贴按什么展开度计算」的权威值。
+     *
+     * 为什么需要它：
+     *   主人 2026-11-28 20:17 报告的第二类症状是
+     *     「qs 托盘部分扩大但磁贴按紧凑计」
+     *   即【托盘高度】和【磁贴展开度】被拆成了两个不同步的变量：
+     *     mExpansionHeight / mTopPadding  → 已经变大（托盘扩大）
+     *     mQsExpansionFraction            → 还是紧凑值（磁贴按紧凑算）
+     *
+     *   smali 实证（NotificationStackScrollLayout）：
+     *     .field public mQsExpansionFraction:F
+     *     setQsExpansionFraction(F)V  line 15544  iput → 唯一写入点
+     *
+     *   探针之前没采这个值，所以看到 pad/qsH 相同而 row1 在 161↔1400
+     *   之间来回翻，却无法判断是哪一侧在抖。补上它之后，
+     *   只要 qsFrac 和 pad 语义不一致，就是这一类 bug 的直接铁证。
+     */
+    private static String qsFracStr(Object nsslObj) {
+        try {
+            if (fQsFrac == null) {
+                fQsFrac = nsslObj.getClass().getDeclaredField("mQsExpansionFraction");
+                fQsFrac.setAccessible(true);
+            }
+            float v = fQsFrac.getFloat(nsslObj);
+            return String.format(java.util.Locale.US, "%.2f", v);
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private static Field fQsFrac;
 
     /** 相对根 View 的绝对 Y（跨过所有 parent 累加 getTop）。 */
     private static int getAbsTop(View v) {
@@ -516,6 +575,328 @@ final class PortraitShadeProbe {
             propAt = now;
         }
         return enabled;
+    }
+
+    // ==================================================================
+    // ★★★ v367：竖屏 topPadding 一致性纠正 ★★★
+    //
+    // ===== 现场证据（主人 2026-11-28 00:06 复现，探针实录）=====
+    //
+    //   00:06:05.040  pad=1211  qsH=1211   ← 正常（pad == qsH）
+    //   00:06:08.045  pad=161   qsH=1400   ← BUG！pad 骤降到 161，QS 还有 1400
+    //   00:06:08.271  pad=1400  qsH=1400   ← 自行恢复
+    //   00:06:10.201  pad=1400  qsH=2038   ← 正常
+    //
+    //   调用栈：SharedNotificationContainerBinder$bind$2$2$2$1.emit
+    //        → NSSL.updateTopPadding
+    //   且 HCSplitTopAlign / HCTopPad 日志【全空】、mSplitShadeEnabled=false
+    //   ⇒ 161 不是我们写的，是官方自己在状态不一致时算出来的。
+    //
+    // ===== 为什么会算出 161 =====
+    //
+    //   竖屏的正常关系是 pad == QS 展开高度（QS 托盘多高，通知就从多高开始）。
+    //   复现时 QS 的 mExpansionHeight 已经是 1400（托盘撑开了），
+    //   但 calculateNotificationsTopPadding 内部走的是「只有 header」的分支,
+    //   返回了横屏遗留语义的 161（正好等于 split 的 QS header 高度）。
+    //   这是官方在「横转竖 + QS 状态机切换」窗口内的自洽性缺口。
+    //
+    // ===== 修法 =====
+    //
+    //   在 onLayout（布局结果已定）这个点，检测竖屏下的不一致：
+    //     pad < 200 且 qsH > 400  → 用 qsH 覆盖 AmbientState.mTopPadding
+    //   然后 requestLayout 让堆叠算法按正确 padding 重排。
+    //
+    //   为什么不碰「QS 已收起」（qsH <= 400）的情况：
+    //     那是用户上滑把托盘藏起来了，通知贴顶是官方正确行为，不能干预。
+    //
+    //   为什么在 onLayout 之后做：
+    //     updateTopPadding 是「过程」，onLayout 是「结果」。
+    //     在结果处纠正，不会和官方的连续写入打架。
+    //
+    // ===== 开关 =====
+    //   debug.hyperclassic.local.portrait_pad_fix   默认 1
+    // ==================================================================
+    private static final String PROP_FIX = "debug.hyperclassic.local.portrait_pad_fix";
+    private static boolean fixEnabled = false;   // ★ v368：v367 方向错误，默认关闭
+    private static long fixPropAt;
+    private static int fixCount;
+
+    private static boolean fixRuntime() {
+        long now = SystemClock.uptimeMillis();
+        if (now - fixPropAt > 800) {
+            try {
+                Object v = propGet.invoke(null, PROP_FIX, "0");
+                fixEnabled = "1".equals(String.valueOf(v).trim());
+            } catch (Throwable t) {
+                fixEnabled = false;
+            }
+            fixPropAt = now;
+        }
+        return fixEnabled;
+    }
+
+    private static void fixPortraitPadding(Object nsslObj) {
+        if (!(nsslObj instanceof android.view.View)) return;
+        android.view.View nssl = (android.view.View) nsslObj;
+
+        // 只在竖屏
+        int ori;
+        try {
+            ori = nssl.getResources().getConfiguration().orientation;
+        } catch (Throwable t) {
+            return;
+        }
+        if (ori != android.content.res.Configuration.ORIENTATION_PORTRAIT) return;
+
+        try {
+            if (fAmbient == null || aTopPadding == null) return;
+            Object amb = fAmbient.get(nsslObj);
+            if (amb == null) return;
+
+            float pad = aTopPadding.getFloat(amb);
+            // 只处理「明显偏小」的异常值
+            if (pad >= 200f || pad < 0f) return;
+
+            int qsH = -1;
+            try {
+                qsH = qsExpandHeight(nsslObj);
+            } catch (Throwable ignored) { }
+            // QS 已收起 → 通知贴顶正常，不干预
+            if (qsH <= 400) return;
+
+            // QS 还在，但 padding 只有 100 多 → 覆盖成 QS 高度
+            aTopPadding.setFloat(amb, (float) qsH);
+
+            // 同步 mStackY（堆叠基准），否则通知仍按旧基准排
+            try {
+                if (aStackY != null) aStackY.setFloat(amb, (float) qsH);
+            } catch (Throwable ignored) { }
+
+            nssl.requestLayout();
+
+            int n = fixCount++;
+            if (n < 10) {
+                android.util.Log.w(TAG, "PORTRAIT-PAD-FIX #" + n
+                        + ": pad " + (int) pad + " -> " + qsH
+                        + " (qsH=" + qsH + ")");
+            }
+        } catch (Throwable t) {
+            error(t);
+        }
+    }
+
+    // ==================================================================
+    // ★★★ v368：竖屏「通知行卡在旧位置」纠正 ★★★
+    //
+    // ===== 主人的关键纠正（2026-11-28 00:11）=====
+    //
+    //   「161 是 QS 托盘【完全隐藏】时的通知顶部位置，
+    //    而问题出现时是通知对齐了【紧凑态】QS 的布局但实际出现的是【完整】QS。」
+    //
+    //   所以 161 本身是合法值，不能像 v367 那样直接覆盖成 qsH。
+    //   v367 方向错了，已废弃（见 PROP_FIX 默认改 0）。
+    //
+    // ===== 真正的根因（smali 实证）=====
+    //
+    //   NotificationStackScrollLayout.updateTopPadding(FZ)V 开头：
+    //
+    //     iget v1, v0, AmbientState;->mTopPadding:I
+    //     if-eq v1, p1, :cond_6        ← ★ 值没变就【跳过整个更新】
+    //     iput p1, v0, ...->mTopPadding:I
+    //     ... updateStackPosition(Z)V
+    //     ... requestChildrenUpdate()V
+    //
+    //   探针实录（00:10:28 ~ 00:10:29）：
+    //     pad=161  qsH=1400            ← 异常：QS 已撑到 1400，pad 还是 161
+    //     pad=1400 qsH=1400 row1=161   ← pad 修好了，但 row1 仍是 161！
+    //
+    //   即：mTopPadding 早已被写成 1400，之后 QS 从紧凑态长到完整态时
+    //   官方再调用 updateTopPadding(1400) → 与旧值相等 → 直接 return →
+    //   【堆叠算法从未按新几何重排】→ 通知行永久停在紧凑态的位置。
+    //
+    // ===== 修法 =====
+    //
+    //   不再改 padding 数值（那是官方语义，161 合法）。
+    //   而是在 onLayout 结果处检测「padding 与 row1 实际位置不一致」，
+    //   手动触发一次 updateStackPosition + requestChildrenUpdate，
+    //   让堆叠算法按当前 AmbientState 重算每一行。
+    //
+    //   判据（都来自探针实测）：
+    //     · 竖屏
+    //     · qsH > 400（QS 确实展开着）
+    //     · |row1Top - pad| > 100（行位置和 padding 明显不符）
+    //     · QS 可见但第一行被压在 QS 区域内（row1Top < qsH）
+    //
+    // ===== 开关 =====
+    //   debug.hyperclassic.local.portrait_stack_refresh   默认 1
+    // ==================================================================
+    private static final String PROP_REFRESH = "debug.hyperclassic.local.portrait_stack_refresh";
+    private static boolean refreshEnabled = true;
+    private static long refreshPropAt;
+    private static int refreshCount;
+    private static int refreshDiag;
+    private static Method mUpdateStackPosition, mRequestChildrenUpdate, mApplyCurrentState;
+    private static boolean refreshResolved;
+
+    private static boolean refreshRuntime() {
+        long now = SystemClock.uptimeMillis();
+        if (now - refreshPropAt > 800) {
+            try {
+                Object v = propGet.invoke(null, PROP_REFRESH, "1");
+                refreshEnabled = !"0".equals(String.valueOf(v).trim());
+            } catch (Throwable t) {
+                refreshEnabled = true;
+            }
+            refreshPropAt = now;
+        }
+        return refreshEnabled;
+    }
+
+    private static void refreshPortraitStack(Object nsslObj) {
+        if (!(nsslObj instanceof android.view.View)) return;
+        android.view.View nssl = (android.view.View) nsslObj;
+
+        int ori;
+        try {
+            ori = nssl.getResources().getConfiguration().orientation;
+        } catch (Throwable t) {
+            return;
+        }
+        if (ori != android.content.res.Configuration.ORIENTATION_PORTRAIT) return;
+
+        try {
+            if (fAmbient == null || aTopPadding == null) return;
+            Object amb = fAmbient.get(nsslObj);
+            if (amb == null) return;
+
+            float pad = aTopPadding.getFloat(amb);
+            if (pad < 200f) return;   // QS 收起时的合法小 padding，不处理
+
+            int qsH = -1;
+            try {
+                qsH = qsExpandHeight(nsslObj);
+            } catch (Throwable ignored) { }
+            if (qsH <= 400) return;   // QS 不可见，正常
+
+            // 第一行通知的实际落点
+            int row1 = firstRowTop(nsslObj);
+            if (row1 < 0) return;
+
+            // 判据：行位置与 padding 明显不符，且被压在 QS 区域内
+            //
+            // ★★★ v371：判据重建（主人 2026-11-28 00:31 实测数据驱动）★★★
+            //
+            // 从真实日志对比三种状态（同一台设备、同一份代码）：
+            //
+            //   异常  00:31:08.290  pad=1400  qsH=1400  row1=161  rows=5
+            //   正常  00:31:08.877  pad=469   qsH=1400  row1=469  rows=7
+            //   正常  00:31:10.881  pad=1211  qsH=2038  row1=1211 rows=7
+            //
+            // 规律非常干净：
+            //   · 正常时 row1 == pad（行就排在 padding 处）
+            //   · 异常时 row1 != pad（pad=1400 但行还在 161）
+            //
+            // 而且异常时 rows 只有 5，正常时是 7 —— 说明堆叠状态是旧的、
+            // 且有 2 行根本没参与布局。
+            //
+            // 所以唯一可靠判据就是【row1 != pad】：布局没按 padding 走。
+            // qsH 只用来确认「QS 确实展开着」（避免收起态误判）。
+            //
+            // 之前那版用 |row1-pad|>100 + row1<qsH-50 太苛刻，
+            // 且 row1 取错对象恒为 0，导致判据虽然"通过"但毫无意义。
+            int diff = Math.abs(row1 - (int) pad);
+            boolean mismatch = diff > 20;        // 行没排在 padding 处
+            boolean qsVisible = qsH > 400;       // QS 确实占着屏幕
+            // ★ 诊断：只在可疑时打印，带 rows 便于确认堆叠完整性
+            if ((mismatch || !qsVisible) && refreshDiag < 30) {
+                refreshDiag++;
+                android.util.Log.i(TAG, "REFRESH-CHK row1=" + row1
+                        + " pad=" + (int) pad + " qsH=" + qsH
+                        + " diff=" + diff
+                        + " mismatch=" + mismatch + " qsVisible=" + qsVisible);
+            }
+            if (!mismatch || !qsVisible) return;
+
+            // 解析方法（一次）
+            //
+            // ★ v370 关键修正（smali 实证）
+            //
+            // 之前调 updateStackPosition + requestChildrenUpdate 无效，因为：
+            //
+            //   requestChildrenUpdate():
+            //     iget-boolean v0, ...->mChildrenUpdateRequested:Z
+            //     if-nez v0, :cond_0        ← 已请求过就直接跳过
+            //     iput-boolean 0x1 ...
+            //     invoke-virtual invalidate()
+            //
+            //   mChildrenUpdateRequested 全类【只被置 true，从不置 false】
+            //   → 一旦置位，后续所有 requestChildrenUpdate() 都是空操作。
+            //   → 我们的 "重排请求" 从未真正触发过重排。
+            //
+            // 真正的重排入口是 applyCurrentState()（smali line 3546）：
+            //   for (i in 0 until childCount)
+            //     child.mViewState.applyToView(child)   ← 把堆叠状态写到 View
+            //   runAnimationFinishedRunnables()
+            //   updateViewShadows()
+            //
+            // 这才是把 ExpandableViewState（含 translationY）落到 View 上的地方。
+            // 直接调用它 = 立刻按当前 AmbientState 重排所有行。
+            //
+            // 先用 updateStackPosition 重算 mStackY（堆叠基准），
+            // 再 applyCurrentState 把结果刷到 View，两步都不可省。
+            if (!refreshResolved) {
+                refreshResolved = true;
+                try {
+                    Class<?> c = nssl.getClass();
+                    mUpdateStackPosition = c.getDeclaredMethod("updateStackPosition", boolean.class);
+                    mUpdateStackPosition.setAccessible(true);
+                    mApplyCurrentState = c.getDeclaredMethod("applyCurrentState");
+                    mApplyCurrentState.setAccessible(true);
+                    mRequestChildrenUpdate = c.getDeclaredMethod("requestChildrenUpdate");
+                    mRequestChildrenUpdate.setAccessible(true);
+                } catch (Throwable t) {
+                    android.util.Log.w(TAG, "stack refresh methods unavailable: " + t);
+                }
+            }
+            if (mUpdateStackPosition == null || mApplyCurrentState == null) return;
+
+            mUpdateStackPosition.invoke(nsslObj, false);
+            mApplyCurrentState.invoke(nsslObj);
+            if (mRequestChildrenUpdate != null) mRequestChildrenUpdate.invoke(nsslObj);
+
+            int n = refreshCount++;
+            if (n < 10) {
+                android.util.Log.w(TAG, "PORTRAIT-STACK-REFRESH #" + n
+                        + ": row1=" + row1 + " pad=" + (int) pad + " qsH=" + qsH);
+            }
+        } catch (Throwable t) {
+            error(t);
+        }
+    }
+
+    /** 取 NSSL 第一个可见子 View 的视觉顶部（绝对坐标，含 translationY）。
+     *
+     * ★ v371 修正：取到了 row1=0（错误对象）。
+     *
+     * 探针 sample() 里用的是同一套循环，但它跳过了 getHeight()<=0 的项，
+     * 且从 NSSL 自身坐标算起。而 Coding酱之前用 getVisualTopLocal 会
+     * 把 NSSL 自身 top 也加进去，导致基准偏移。
+     *
+     * 现在改成【相对 NSSL】的值 —— 与 AmbientState.mTopPadding 同一基准，
+     * 才能直接比较 row1 与 pad。探针输出 row1 时也是这个基准
+     * （样例行 row1=(0+161)=161 对应 pad=1400 的同一坐标系）。
+     */
+    private static int firstRowTop(Object nsslObj) {
+        if (!(nsslObj instanceof android.view.ViewGroup)) return -1;
+        android.view.ViewGroup g = (android.view.ViewGroup) nsslObj;
+        for (int i = 0; i < g.getChildCount(); i++) {
+            android.view.View c = g.getChildAt(i);
+            if (c == null || c.getVisibility() != android.view.View.VISIBLE) continue;
+            if (c.getHeight() <= 0) continue;
+            // 相对 NSSL 的视觉位置：自身 top + translationY 即可
+            return c.getTop() + Math.round(c.getTranslationY());
+        }
+        return -1;
     }
 
     private static void error(Throwable t) {

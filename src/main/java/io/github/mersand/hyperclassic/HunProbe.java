@@ -70,7 +70,7 @@ final class HunProbe {
 
     private static final String CHANNEL_ID = "hc_test_hun";
 
-    /** ★ v355：HUN 横滑修复开关（默认开）。
+    /** ★ v416：HUN 横滑修复 —— 已改为【常驻修复】，不再受 prop 控制。
      *
      * 病变：ExpandableNotificationRow.setTranslation(F) 有两条路径
      *   ① mDismissUsingRowTranslationX == true  → setTranslationX(dx) 整行一起动
@@ -84,12 +84,15 @@ final class HunProbe {
      *
      * 修法：对 HUN 行强制 setDismissUsingRowTranslationX(true, true)，
      * 让它走路径 ① —— 整行（含玻璃）一起动，且跳过 shelfIcon 反向平移。
+     *
+     * 【为什么改成常驻】
+     *   主人 2026-12-02 要求：既然是已稳定的修复，就不要留 prop 开关。
+     *   原 prop debug.hyperclassic.hun_fix 已废弃，读到也不再生效
+     *   —— 避免「设成 0 之后忘了改回来」导致修复悄悄失效。
      */
     private static final String PROP_FIX = "debug.hyperclassic.hun_fix";
-    /** ★ v355：shelf icon 是否跟随（默认 0 = 不跟随，即官方反向补偿也一并跳过）。 */
-    private static final String PROP_SHELF = "debug.hyperclassic.hun_shelf_follow";
 
-    /** ★ v356：HUN 顶部留白模式。
+    /** ★ v356：HUN 顶部留白模式 —— 同样改为【常驻修复】。
      *
      * 病变：HeadsUpManagerInjectorImplKt.miuiHeadsUpInset(ctx) 在横屏走
      *   cutout.getSafeInsetTop() + heads_up_status_bar_padding
@@ -98,13 +101,13 @@ final class HunProbe {
      *
      * 竖屏分支用 SystemBarUtils.getStatusBarHeight(ctx) + base，是正常的。
      *
-     * 模式：
-     *   0 = 关闭修复（官方原值）
-     *   1 = 横屏改成 状态栏高度 + base（与竖屏同语义）★ 默认
-     *   2 = 横屏改成 状态栏高度 + base + extra（extra 由 PROP_TOP_EXTRA 给）
+     * 【v416 常驻化】固定使用模式 1（状态栏高度 + base，与竖屏同语义）。
+     *   原 prop debug.hyperclassic.hun_pad_mode 已废弃。
+     *   模式 2 的 extra 微调也一并移除 —— 实测模式 1 已经正确，
+     *   保留额外旋钮只会增加「不知道被谁改坏了」的风险。
      */
     private static final String PROP_PAD_MODE = "debug.hyperclassic.hun_pad_mode";
-    /** 模式 2 的额外像素增量。 */
+    /** 已废弃：v416 起 padding 固定为模式 1，不再读额外增量。 */
     private static final String PROP_PAD_EXTRA = "debug.hyperclassic.hun_pad_extra";
 
     private HunProbe() {
@@ -347,10 +350,8 @@ final class HunProbe {
      */
     static void installHunFix(XposedModule module, ClassLoader cl) {
         try {
-            if (!on(PROP_FIX, true)) {
-                L.always(TAG, "hunFix disabled (prop " + PROP_FIX + ")");
-                return;
-            }
+            // ★ v416：常驻修复 —— 不再检查 prop，无条件安装。
+            //   （原 `if (!on(PROP_FIX, true))` 已移除，见字段注释）
             Class<?> rowCls = Class.forName(
                     "com.android.systemui.statusbar.notification.row.ExpandableNotificationRow",
                     false, cl);
@@ -419,11 +420,8 @@ final class HunProbe {
      */
     static void installPaddingFix(XposedModule module, ClassLoader cl) {
         try {
-            final int mode = intProp(PROP_PAD_MODE, 1);
-            if (mode <= 0) {
-                L.always(TAG, "padFix disabled (mode=0)");
-                return;
-            }
+            // ★ v416：常驻修复 —— 固定用模式 1，不再读 prop。
+            //   横屏补上真实状态栏高度，语义与竖屏官方分支一致。
             Class<?> kt = Class.forName(
                     "com.android.systemui.statusbar.notification.policy.HeadsUpManagerInjectorImplKt",
                     false, cl);
@@ -452,13 +450,12 @@ final class HunProbe {
                             if (sbh <= 0) {
                                 return result;
                             }
-                            int extra = mode >= 2 ? intProp(PROP_PAD_EXTRA, 0) : 0;
+                            int extra = 0;   // ★ v416：常驻化后不再支持额外增量，固定 0
                             int fixed = orig + sbh + extra;
                             int n = PAD_LOGS.getAndIncrement();
                             if (n < 20) {
                                 L.always(TAG, "padFix: miuiHeadsUpInset " + orig
-                                        + " -> " + fixed + " (sbh=" + sbh
-                                        + " extra=" + extra + " mode=" + mode + ") #" + n);
+                                        + " -> " + fixed + " (sbh=" + sbh + ") #" + n);
                             }
                             return fixed;
                         } catch (Throwable ignored) {
@@ -466,7 +463,7 @@ final class HunProbe {
                         }
                     });
 
-            L.always(TAG, "padFix installed (mode=" + mode + ")");
+            L.always(TAG, "padFix installed (resident, mode=1)");
         } catch (Throwable t) {
             L.always(TAG, "padFix install FAILED: " + t);
         }

@@ -399,12 +399,39 @@ final class SplitLayoutBridge {
             if(!CcHooks.diagnosticLandscapeNow()) {
                 // ★ v358：CLIP_STATE 也要参与判定，避免「只有裁剪状态残留但 ORIGINAL 已空」
                 //   的极端情况让横屏裁剪泄漏到竖屏。
-                if(!restoredForPortrait && (!ORIGINAL.isEmpty() || !CLIP_STATE.isEmpty())) {
-                    restoredForPortrait=true;
+                //
+                // ★★★ v366 关键修复（主人 2026-11-27 23:56 实测截图）★★★
+                //
+                // ===== 旧逻辑的致命缺陷：单向锁 =====
+                //   if (!restoredForPortrait && (残留非空)) { restoredForPortrait = true; restore(); }
+                //   restoredForPortrait 一旦置 true，只要没转回横屏就【永不复位】。
+                //
+                // ===== 造成的结果（截图实证）=====
+                //   竖屏下 dumpsys 竟然是：
+                //     NotificationShadeWindowView  0,0-3200,1440   ← 横屏尺寸
+                //     NotificationStackScrollLayout 1612,0-3189,1440 ← 右半屏！
+                //     ShadeHeaderContainer         0,0-1577,1440   ← 收窄宽度残留
+                //   视觉上就是主人截图里那种「QS 磁贴只在左上角小块、
+                //   通知挤在屏幕右侧」的 split 布局。
+                //
+                //   成因链条：
+                //     ① 旋转窗口内方向判定翻转 → 某帧判为横屏 → 写入横屏 LP
+                //     ② 下一帧判为竖屏 → restore() 一次，置 restoredForPortrait=true
+                //     ③ 再下一帧又判为横屏 → 再次写入横屏 LP，并把标志清回 false
+                //        （第 410 行 restoredForPortrait=false）
+                //     ④ 但若此时 already 在竖屏且标志没被清（或 restore 又被后续帧撤销），
+                //        残留就永久留在竖屏里
+                //
+                //   核心问题：【restore 必须幂等到「竖屏下残留一定为空」】，
+                //   而不是「只做一次就不管」。restore() 内部有参数比对，重复调用
+                //   在没有残留时不会 setLayoutParams（不会触发 requestLayout），
+                //   所以每帧无条件调用是安全的。
+                if(!ORIGINAL.isEmpty() || !CLIP_STATE.isEmpty()) {
                     restore();
                     if(LOGS.getAndIncrement()<6) android.util.Log.i("HCShadeLayout",
-                            "portrait: restored original LPs + clip state once");
+                            "portrait: restored original LPs + clip state");
                 }
+                restoredForPortrait=true;
                 return;
             }
             restoredForPortrait=false;

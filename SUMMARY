@@ -1,1 +1,18 @@
 为 HyperOS 4 经典控制中心解锁横屏双列布局，并补齐柔光玻璃材质渲染
+
+【最近更新 2026-12-02】QS 磁贴图标染色链路全面修复（v400→v415）
+详见 docs/FIXED_20261202_QS_TILE_ICON_COLOR.md
+
+核心不变量（改动前必读）：
+- 层语义：LayerDrawable 的最后【一层】永远是图标，前面都是背景层。
+  不要用「宽度 < ivW*3/4」判断图标层 —— 振动磁贴的图标层是满尺寸 173x173，
+  会被误判成背景层而永不染白（v410 已修）。
+- 图标层只 setColorFilter(白, SRC_IN) + setAlpha(255)，绝不叠加 setTint。
+  tint 与 colorFilter 是两套独立管线，同时开会二次混合，细笔画掉到 0.8（v404）。
+- 背景层颜色由官方资源决定（启用 #ff0099ff / 禁用 #1a000000），
+  我们只负责清掉 forceIconWhite 留下的 colorFilter 与 tint，不要主动染色。
+- 禁用态的 LayerDrawable 可能是 n=3（灰底 + 蓝底 + 图标），
+  中间的多余背景层必须 setAlpha(0)，否则关闭后仍显示蓝底（v413）。
+- 所有 draw guard 都挂了「状态指纹」短路防自激重绘，
+  指纹必须包含【层对象 identityHashCode】和 drawable 引用，
+  只含 state/层数会在官方 setImageDrawable 换新对象时漏检（v415）。

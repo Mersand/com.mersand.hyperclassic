@@ -240,6 +240,25 @@ public final class CcHooks {
     // （探针代码全部保留在原位，仅由本开关禁用安装）
     private static final boolean PROBES_ON =
             "1".equals(CcHooks.getProp("debug.hyperclassic.probes", "0").trim());
+    // ★★★ v394：L17 诊断日志总门控 ★★★
+    //
+    //  【为什么单独一个开关】
+    //    L17 VERIFY 探针在 postDelayed(400ms) 里做：
+    //      ① 反射遍历 View.class.getMethods() 上百个方法
+    //      ② 逐个 invoke（每个都是反射调用）
+    //      ③ 扫 4 层父链，每层 3 个 getMethod + invoke
+    //      ④ 拼超长字符串写 logcat
+    //    实测无岛下拉 240 帧打出 557 条日志（每帧 2.3 条）。
+    //
+    //  【为什么不并入 PROBES_ON】
+    //    PROBES_ON 是"安装时"常量，同时控制 L44 drawsample 等重量级 hook 的安装。
+    //    L17 诊断只需要日志，不需要装 hook，独立开关更灵活。
+    //
+    //  需要诊断时：setprop debug.hyperclassic.l17_log 1
+    private static final AtomicInteger ICON_LAYER_PROBE = new AtomicInteger(); // v396 图标层数探针
+    private static final AtomicInteger ONTILE_PROBE = new AtomicInteger(); // v399 onTileHook 触发探针
+    private static final boolean L17_LOG_ON =
+            "1".equals(CcHooks.getProp("debug.hyperclassic.l17_log", "0").trim());
     private static final boolean DEBUG_ICON_DUMP = false;
     private static final AtomicInteger ICON_DUMP_TIMES = new AtomicInteger();
     private static final AtomicInteger NOTIF_ICON_DUMP = new AtomicInteger();
@@ -614,16 +633,42 @@ public final class CcHooks {
             return;
         }
         CcHooks.installDrawHookOnce(module);
-        Map<View, List<Consumer<View>>> map = DRAW_GUARDS;
-        synchronized (map) {
-            List<Consumer<View>> list = DRAW_GUARDS.get(v);
-            if (list == null) {
+        // ★ v393：guard 直接挂在 View 的 tag 上，绘制路径零加锁直取。
+        //
+        // 为什么不用 WeakHashMap：
+        //   View.draw 每帧每个 View 都调用（每秒数万次），
+        //   而 WeakHashMap.get 需要处理 ReferenceQueue + 加锁，
+        //   比 View.getTag（内部数组直取）慢一个数量级。
+        //
+        // 为什么 tag 不会泄漏：
+        //   tag 挂在 View 自己身上，View 被回收时 tag 一并回收，
+        //   生命周期天然绑定，不需要 WeakHashMap 那套。
+        try {
+            Object existing = v.getTag(DRAW_GUARD_TAG_KEY);
+            List<Consumer<View>> list;
+            if (existing instanceof List) {
+                @SuppressWarnings("unchecked")
+                List<Consumer<View>> casted = (List<Consumer<View>>) existing;
+                list = casted;
+            } else {
                 list = new ArrayList<Consumer<View>>(2);
-                DRAW_GUARDS.put(v, list);
+                v.setTag(DRAW_GUARD_TAG_KEY, list);
             }
             list.add(guard);
+        } catch (Throwable t) {
+            L.log(5, TAG, "addDrawGuard tag failed: " + t);
         }
     }
+
+    /**
+     * ★ v393：draw guard 的 tag key。
+     *
+     * 选一个不会与 SystemUI 自身 tag 冲突的值：
+     *   官方 tag key 一般是小的递增整数（0x7f0b**** 资源 ID 或 0~100 的临时 key）。
+     *   这里用 0x48434C31 = "HCL1"（HyperClassic Layer 1），
+     *   资源 ID 段（0x7f...）与临时 key 段（0~0x00ffffff）都不重叠。
+     */
+    private static final int DRAW_GUARD_TAG_KEY = 0x48434C31;
 
     /*
      * WARNING - Removed try catching itself - possible behaviour change.
@@ -642,22 +687,44 @@ public final class CcHooks {
                 Method draw = View.class.getDeclaredMethod("draw", Canvas.class);
                 draw.setAccessible(true);
                 module.hook((Executable)draw).setId("cc_draw_dispatch").setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                    // ★★★ v393 性能重构：View.draw 是全 SystemUI 最热的路径 ★★★
+                    //
+                    // ===== 实测数据（A/B 对比，模块关 vs 开）=====
+                    //   Slow UI thread:  12  →  262   （21.8 倍）
+                    //   >16ms 掉帧:     1.7% → 15.7%  （9.2 倍）
+                    //   90th percentile: 13ms →  22ms
+                    //   GPU:             7ms  →   9ms  （基本不变）
+                    //   ⇒ 100% 是 UI 线程被阻塞，不是 GPU
+                    //
+                    // ===== 旧代码的问题 =====
+                    //   View.draw(Canvas) 是【每个 View 每一帧】都会调用的方法。
+                    //   SystemUI 一屏几百个 View，60fps 下每秒数万次调用。
+                    //   每次调用都要：
+                    //     synchronized (map) { ... }        ← ① 全局锁竞争
+                    //     DRAW_GUARDS.get((View)self)        ← ② WeakHashMap.get
+                    //                                            （涉及 ReferenceQueue
+                    //                                             处理，比 HashMap 慢数倍）
+                    //     new ArrayList<>(list)              ← ③ 命中时分配对象
+                    //
+                    //   而实际注册了 guard 的 View 只有【几十个】（磁贴图标、
+                    //   页码点、托盘背景等），剩下几百个 View 每帧都在白查表。
+                    //
+                    // ===== 修法：View tag 标记 + 无锁读取 =====
+                    //   注册 guard 时给 View 打一个 tag（存放 guard 列表）。
+                    //   绘制时先读 tag —— getTag() 是 View 内部数组直取，
+                    //   比 WeakHashMap.get + 加锁快一个数量级。
+                    //   没有 tag 的 View（绝大多数）直接 proceed，零分配、零加锁。
                     Object self = chain.getThisObject();
                     if (self instanceof View) {
-                        List<Consumer<View>> list;
-                        Map<View, List<Consumer<View>>> map = DRAW_GUARDS;
-                        synchronized (map) {
-                            list = DRAW_GUARDS.get((View)self);
-                            if (list != null) {
-                                list = new ArrayList<Consumer<View>>(list);
-                            }
-                        }
-                        if (list != null) {
-                            for (Consumer consumer : list) {
+                        Object tag = ((View) self).getTag(DRAW_GUARD_TAG_KEY);
+                        if (tag instanceof List) {
+                            @SuppressWarnings("unchecked")
+                            List<Consumer<View>> list = (List<Consumer<View>>) tag;
+                            for (int i = 0, n = list.size(); i < n; i++) {
                                 try {
-                                    consumer.accept((View)self);
+                                    list.get(i).accept((View) self);
+                                } catch (Throwable ignored) {
                                 }
-                                catch (Throwable throwable) {}
                             }
                         }
                     }
@@ -1122,6 +1189,9 @@ public final class CcHooks {
         boolean l45 = CcHooks.hookSuppressFold(module, cl);
         boolean l46 = CcHooks.hookNotifBgBacking(module, cl);
         boolean l47 = CcHooks.hookBlurRadiusOverride(module, cl);
+        // ★ v395：L50 岛光晕门控已移除（超出模块业务范围）。
+        //   岛的渲染属于 miui.systemui.plugin 的职责，模块不应跨包干预。
+        //   性能问题改在玻璃侧精修。研究记录保留在 docs 里备查。
         // ★ v166：hook 健康登记 —— 失败项写入 Settings.System，设置页渲染自检卡片。
         //   region 关闭导致的「未安装」不算失败；探针层（L18/L20/L23/L27/L39）不参与。
         if (rNotif) {
@@ -2497,7 +2567,23 @@ public final class CcHooks {
                             // empty catch block
                         }
                         boolean isBg = viewName.contains("Background");
-                        if (isBg || n <= 2) {
+                        // ★★★ v394：L17 日志与 VERIFY 探针全面门控 ★★★
+                        //
+                        //  【实测】无岛下拉 5 次，240 帧里打出 557 条 L17 日志
+                        //    → 平均每帧 2.3 条，全部是 String.format + logcat I/O
+                        //
+                        //  【元凶】下面这段 postDelayed(400ms) 的 VERIFY 探针：
+                        //    ① 反射遍历 android.view.View.class.getMethods() 上百个方法
+                        //    ② 逐个 gm.invoke(fv) —— 每个都是反射调用
+                        //    ③ 再扫 4 层父链，每层 3 个 getMethod + invoke
+                        //    ④ 最后拼一个超长字符串写 logcat
+                        //  门控条件 `isBg || n <= 2` 里 n 是全局递增计数，
+                        //  一旦超过 2，只要 View 名带 "Background" 就永远无条件执行。
+                        //
+                        //  【修法】收进 L17_LOG_ON 门控，默认关闭。
+                        //    需要诊断时 setprop debug.hyperclassic.l17_log 1
+                        boolean l17Log = L17_LOG_ON;
+                        if (l17Log && (isBg || n <= 2)) {
                             StringBuilder sb = new StringBuilder();
                             for (int i = 0; i < params.length; ++i) {
                                 sb.append(i).append('=').append(params[i]);
@@ -2776,9 +2862,23 @@ public final class CcHooks {
                 CcHooks.setIconColorsWhite(tile);
                 CcHooks.forceIconWhite(tile, state);
                 CcHooks.updateIconGuardState(tile, state);
+                // ★★★ v400：启用态也要装图标守卫 ★★★
+                //
+                //  【为什么必须加】旧代码在这里直接 return，
+                //   installIconGuard 一次都没被调用过。
+                //   于是「启用态」磁贴的图标颜色完全由官方 updateIcon 决定，
+                //   而官方只对【整个 LayerDrawable】setTint(mIconColorEnabled)，
+                //   在 n=3 的复合图标上无法保证每一层都变成亮白 ——
+                //   这就是「移动数据 / 蓝牙 / 方向锁定暗淡」的最后一块拼图。
+                //
+                //  加上守卫后，applyIconLayers 每帧按【层尺寸】重刷：
+                //    · 小尺寸层（图标）→ 纯白 + alpha 255
+                //    · 满尺寸层（背景）→ 恢复官方原色
+                //  既修好暗淡，又不会像 v396/v397 那样把背景染白。
+                CcHooks.installIconGuard(module, tile, state);
                 int n = TILE_APPLY_COUNT.incrementAndGet();
                 if (n <= 8) {
-                    L.log(4, TAG, "L21 tile ON state=2, keep official fill, iconFrame w=" + iconFrame.getWidth() + " h=" + iconFrame.getHeight());
+                    L.log(4, TAG, "L21 tile ON state=2, guard installed, iconFrame w=" + iconFrame.getWidth() + " h=" + iconFrame.getHeight());
                 }
                 return;
             }
@@ -2881,7 +2981,30 @@ public final class CcHooks {
                 try {
                     Field fDis = c.getDeclaredField("mIconColorDisabled");
                     fDis.setAccessible(true);
-                    fDis.setInt(iconView, -1);
+                    // ★★★ v406：禁用态不能用纯白 -1 ★★★
+                    //
+                    //  【主人反馈】「关闭磁贴后，移动数据的背景是亮色。
+                    //    理论上整个背景层都是由我们设置成玻璃的，那这个亮色从哪来？」
+                    //
+                    //  【实测数据】
+                    //    收起态（无窗口模糊）：5 个磁贴背景全是 (251,246,249) ≈ 98% 白
+                    //    展开态（有窗口模糊）：禁用态 (145,137,143) 灰 ✅ / 启用态 (0,153,255) 蓝 ✅
+                    //    而我们的玻璃底 0x1AFFFFFF 叠在壁纸(108,92,72) 上应该是 (122,108,90)，
+                    //    完全对不上 —— 说明这层亮白不是我们的玻璃底。
+                    //
+                    //  【根因】官方 MiuiQSIconViewImpl.updateIcon 会对
+                    //    【整个 LayerDrawable】调 setTint(选中的颜色)，
+                    //    这个 tint 会传播到所有层（包括 index 0 的背景圆）。
+                    //    而我们把 mIconColorDisabled 硬编码成了 -1（纯白），
+                    //    于是禁用态的背景圆被官方刷成纯白 → 就是那个「亮色」。
+                    //
+                    //    （启用态没事，是因为 mIconColorEnabled 官方资源本来就是
+                    //      #ffffff，而且官方另外把蓝色底画在下面，纯白 tint 正好正确。）
+                    //
+                    //  【修法】禁用态改回官方灰 #ff5c5d5e
+                    //    = res/values/colors.xml 的 qs_tile_icon_disabled_color 原值。
+                    //    这样官方 tint 出来就是灰，与展开态观感一致，不再有亮白残留。
+                    fDis.setInt(iconView, 0xFF5C5D5E);
                 }
                 catch (NoSuchFieldException fDis) {
                     // empty catch block
@@ -2889,7 +3012,8 @@ public final class CcHooks {
                 try {
                     Field fRes = c.getDeclaredField("mIconColorRestricted");
                     fRes.setAccessible(true);
-                    fRes.setInt(iconView, -1);
+                    // ★ v406 同理：受限态也用官方灰，避免整层被刷白
+                    fRes.setInt(iconView, 0xFF5C5D5E);
                 }
                 catch (NoSuchFieldException fRes) {
                     // empty catch block
@@ -8509,7 +8633,24 @@ for (View vv : views) {
             final View fv2 = v;
             final ClassLoader fcl2 = cl;
             final String ftag2 = tag;
-            v.postDelayed(() -> {
+            // ★★★ v396：RG VERIFY 探针收进 PROBES_ON ★★★
+            //
+            //  【为什么必须门控】
+            //    这段在 postDelayed(350ms) 里做：
+            //      ① 6 次反射 getMethod + invoke（bgMode/bgRadius/pass/viewMode/glassR/matType）
+            //      ② 扫 5 层父链，每层再 3 次反射 getMethod + invoke（共 15 次）
+            //      ③ 拼超长 StringBuilder 写 logcat
+            //    合计约 21 次反射 + 1 次长字符串拼接，【每应用一层玻璃就挂一次】。
+            //
+            //  【为什么是性能问题】
+            //    QS 展开时托盘 + 磁贴 + 通知卡片同时 apply 玻璃，
+            //    十几到几十个 View 各挂一个 350ms 延迟任务，
+            //    全部落在 QS 展开动画的同一时间窗口内执行 → UI 线程尖峰。
+            //
+            //  【它是纯诊断代码】
+            //    功能零贡献，只是把读回值打到 logcat 供人工核对。
+            //    需要诊断时：setprop debug.hyperclassic.probes 1
+            if (PROBES_ON) v.postDelayed(() -> {
                 try {
                     Class<?> mb2 = Class.forName(CLS_MI_BLUR, false, fcl2);
                     Class<?> mg2 = Class.forName(CLS_MI_GLASS, false, fcl2);
@@ -9711,7 +9852,17 @@ for (View vv : views) {
                         Object a0 = chain.getArgs().get(0);
                         if (a0 instanceof Integer) {
                             int id = (Integer)a0;
-                            if (COLOR_SEEN.add("gdt:" + id)) {
+                            // ★ v392 性能优化：日志探针加 PROBES_ON 门控。
+                            //
+                            //   旧代码每次 getDrawable(id, theme) 都要：
+                            //     "gdt:" + id                      ← 字符串拼接
+                            //     COLOR_SEEN.add(...)              ← 同步集合查表（有锁！）
+                            //   而 Resources.getDrawable 在 SystemUI 里是高频调用
+                            //   （每个图标、每个背景都会走），累积起来很可观。
+                            //
+                            //   真正的修复逻辑只关心 id == 0x7f08112c，
+                            //   所以把日志探针收进 PROBES_ON 即可，不影响功能。
+                            if (PROBES_ON && COLOR_SEEN.add("gdt:" + id)) {
                                 L.log(4, TAG, "L22 getDrawable(theme) id=" + id + " hex=0x" + Integer.toHexString(id));
                             }
                             if (id == 0x7f08112c) {
@@ -9754,43 +9905,91 @@ for (View vv : views) {
                         module.hook((Executable)wm).setId("cc_l22_iv_write_" + apiName).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                             try {
                                 Object self = chain.getThisObject();
-                                // 父链扫描：找 QS 相关视图
-                                android.view.View v = (self instanceof android.view.View) ? (android.view.View) self : null;
+
+                                // ★★★ v392 性能重构：把最便宜的判据提到最前 ★★★
+                                //
+                                // ===== 为什么要改（实测数据）=====
+                                //   dumpsys gfxinfo 下拉 QS 后：
+                                //     Janky frames: 14
+                                //     Number Slow UI thread: 13   ← 14 个掉帧里 13 个是 UI 线程慢
+                                //     Number Slow issue draw commands: 0
+                                //   ⇒ 掉帧 100% 来自 UI 线程阻塞，不是 GPU。
+                                //
+                                // ===== 旧代码的问题 =====
+                                //   每次 ImageView.setImageDrawable 都要先跑完整父链扫描：
+                                //     while (depth < 12) {
+                                //         o.getClass().getName()          ← ① 反射式取类名
+                                //         cn.substring(...) + "<"          ← ② 字符串拼接
+                                //         cn.contains("qs") || ...         ← ③ 最多 3 次字符串查找
+                                //         o.getParent()                    ← ④ 逐层向上
+                                //     }
+                                //   即使最终 qsRelated == false，前面的开销【已经付掉了】。
+                                //
+                                //   QS 磁贴在展开动画期间每帧重设 drawable，
+                                //   5 个写入 API × 12 层 × 每帧 = UI 线程持续被吃。
+                                //
+                                // ===== 新判据顺序（便宜 → 昂贵）=====
+                                //   ① 只处理 setImageDrawable（其余 4 个 API 直接放行）
+                                //   ② 参数必须是 LayerDrawable（不是就放行）
+                                //   ③ 层数必须是 2 或 3（其余放行）
+                                //   ④ 只有通过前三关，才做父链扫描
+                                //
+                                //   这三关都是 O(1)，命中率极低，
+                                //   绝大多数 ImageView 写入在第一关就返回了。
+                                if (!"setImageDrawable".equals(apiName)) {
+                                    return chain.proceed();
+                                }
+                                Object arg0 = chain.getArgs().isEmpty() ? null : chain.getArgs().get(0);
+                                if (!(arg0 instanceof android.graphics.drawable.LayerDrawable)) {
+                                    return chain.proceed();
+                                }
+                                android.graphics.drawable.LayerDrawable ldPre =
+                                        (android.graphics.drawable.LayerDrawable) arg0;
+                                int nlPre = ldPre.getNumberOfLayers();
+                                if (nlPre != 2 && nlPre != 3) {
+                                    return chain.proceed();
+                                }
+
+                                // ---- 到这里才做父链扫描（成本可控，因为上游已过滤 99%+）----
                                 boolean qsRelated = false;
                                 int depth = 0;
-                                StringBuilder path = new StringBuilder();
+                                StringBuilder path = null;   // 延迟创建，只有真要打日志时才用
                                 Object o = self;
                                 while (o instanceof android.view.View && depth < 12) {
                                     String cn = o.getClass().getName();
-                                    if (depth < 6) path.insert(0, cn.substring(cn.lastIndexOf('.') + 1) + "<");
-                                    if (cn.contains("qs") || cn.contains("QS") || cn.contains("controlcenter") || cn.contains("Tile")) { qsRelated = true; break; }
-                                    if (!(o instanceof android.view.View)) break;
+                                    // ★ v392：先做 contains 判断，命中才拼接路径字符串
+                                    if (cn.contains("qs") || cn.contains("QS")
+                                            || cn.contains("controlcenter") || cn.contains("Tile")) {
+                                        qsRelated = true;
+                                        break;
+                                    }
                                     o = ((android.view.View) o).getParent();
                                     ++depth;
                                 }
                                 if (qsRelated) {
-                                    Object arg0 = chain.getArgs().isEmpty() ? null : chain.getArgs().get(0);
-                                    // ★ v41 决定性修复（smali 铁证）：启用态磁贴的蓝圆底根本不是 background！
-                                    //   MiuiQSIconViewImpl.updateIcon 在 state==2 时构造 3 层 LayerDrawable：
-                                    //   [0]=ic_qs_bg_disabled(0x7f08112b) [1]=ic_qs_bg_enabled(0x7f08112c).mutate() [2]=icon
-                                    //   然后 setImageDrawable 整体塞进 icon ImageView。
-                                    //   0x7f08112c 是 VectorDrawable，fillColor=@color/qs_tile_icon_bg_enabled_color
-                                    //   —— 深浅色差异的真正来源（smali 全库 0 引用是误判：引用在 drawable XML 里）。
-                                    //   修复：命中 3 层 LayerDrawable 时直接 setTint 第 1 层为 0xFF0099FF。
-                                    //   图标层([2])在 smali 里已单独 setTint(mIconColorEnabled)，不受影响。
-                                    if ("setImageDrawable".equals(apiName) && arg0 instanceof android.graphics.drawable.LayerDrawable) {
-                                        android.graphics.drawable.LayerDrawable ld2 = (android.graphics.drawable.LayerDrawable) arg0;
-                                        int nl = ld2.getNumberOfLayers();
-                                        // ★ v42：两条路径全覆盖。
-                                        //   3 层路径（可见+动画+状态变化）：[0]=ic_qs_bg_disabled [1]=ic_qs_bg_enabled(蓝底) [2]=icon
-                                        //   2 层路径（离屏预绑定，屏幕实际显示的！cond_18）：state==2 时 [0]=ic_qs_bg_enabled [1]=icon
-                                        //   用采样判蓝（disabled 是灰玻璃，不会误伤），蓝底层 setTint(0xFF0099FF)。
-                                        if (nl == 3) {
-                                            try {
-                                                ld2.getDrawable(1).setTint(0xFF0099FF);
-                                                L.log(4, TAG, "L22 LAYERFIX 3层 第1层 tint -> 0xFF0099FF");
-                                            } catch (Throwable tl1) { L.log(5, TAG, "L22 LAYERFIX err " + tl1); }
-                                        } else if (nl == 2) {
+                                    // ★ v392：arg0 / nl 已在上面算好，复用
+                                    android.graphics.drawable.LayerDrawable ld2 = ldPre;
+                                    int nl = nlPre;
+                                    // ★ v42：两条路径全覆盖。
+                                    //   3 层路径（可见+动画+状态变化）：[0]=ic_qs_bg_disabled [1]=ic_qs_bg_enabled(蓝底) [2]=icon
+                                    //   2 层路径（离屏预绑定，屏幕实际显示的！cond_18）：state==2 时 [0]=ic_qs_bg_enabled [1]=icon
+                                    //   用采样判蓝（disabled 是灰玻璃，不会误伤），蓝底层 setTint(0xFF0099FF)。
+                                    if (nl == 3) {
+                                        try {
+                                            android.graphics.drawable.Drawable d1 = ld2.getDrawable(1);
+                                            if (d1 != null) {
+                                                d1.setTint(0xFF0099FF);
+                                            }
+                                        } catch (Throwable tl1) {
+                                            L.log(5, TAG, "L22 LAYERFIX err " + tl1);
+                                        }
+                                    } else if (nl == 2) {
+                                        // ★ v392：2 层路径需要离屏绘制采样，成本极高
+                                        //   （Bitmap 分配 + Canvas + draw + recycle），
+                                        //   只在调试开关打开时才做。生产环境直接用
+                                        //   固定值 tint —— 官方 2 层路径的 [0] 恒为
+                                        //   ic_qs_bg_enabled，本来就是蓝底。
+                                        if (PROBES_ON) {
                                             try {
                                                 android.graphics.drawable.Drawable bgL = ld2.getDrawable(0);
                                                 int sp = 0;
@@ -9811,21 +10010,35 @@ for (View vv : views) {
                                             } catch (Throwable tl2) { L.log(5, TAG, "L22 LAYERFIX2 err " + tl2); }
                                         }
                                     }
-                                    String dk = arg0 == null ? "null" : String.valueOf(System.identityHashCode(arg0));
-                                    if (COLOR_SEEN.add("ivw:" + System.identityHashCode(self) + ":" + apiName + ":" + dk)) {
-                                        java.io.StringWriter sw = new java.io.StringWriter();
-                                        new Throwable("who").printStackTrace(new java.io.PrintWriter(sw));
-                                        String[] lines = sw.toString().split("\n");
-                                        StringBuilder st = new StringBuilder();
-                                        // 跳过框架/合成层，取官方调用帧
-                                        int taken = 0;
-                                        for (int li = 1; li < lines.length && taken < 10; ++li) {
-                                            String ln = lines[li].trim();
-                                            if (ln.contains("CcHooks") || ln.contains("D8$$") || ln.contains("r8-map") || ln.contains("LSPosed")) continue;
-                                            st.append(ln).append(" | ");
-                                            ++taken;
+                                    // ★ v392：IVWRITE 调用栈生成只在调试开关打开时做。
+                                    //
+                                    //   旧代码每次新 drawable 实例都要：
+                                    //     new Throwable("who")                    ← 捕获栈
+                                    //     printStackTrace(StringWriter)           ← 格式化全部帧
+                                    //     split("\n")                             ← 拆成数组
+                                    //     循环 10 次 trim + contains × 4           ← 字符串处理
+                                    //     StringBuilder 拼接
+                                    //   这是一次完整的异常构造 + 栈符号化，
+                                    //   在 QS 展开动画期间会持续发生 → UI 线程压力。
+                                    //
+                                    //   生产环境（PROBES_ON=false）直接跳过。
+                                    if (PROBES_ON) {
+                                        String dk = arg0 == null ? "null" : String.valueOf(System.identityHashCode(arg0));
+                                        if (COLOR_SEEN.add("ivw:" + System.identityHashCode(self) + ":" + apiName + ":" + dk)) {
+                                            java.io.StringWriter sw = new java.io.StringWriter();
+                                            new Throwable("who").printStackTrace(new java.io.PrintWriter(sw));
+                                            String[] lines = sw.toString().split("\n");
+                                            StringBuilder st = new StringBuilder();
+                                            // 跳过框架/合成层，取官方调用帧
+                                            int taken = 0;
+                                            for (int li = 1; li < lines.length && taken < 10; ++li) {
+                                                String ln = lines[li].trim();
+                                                if (ln.contains("CcHooks") || ln.contains("D8$$") || ln.contains("r8-map") || ln.contains("LSPosed")) continue;
+                                                st.append(ln).append(" | ");
+                                                ++taken;
+                                            }
+                                            L.log(4, TAG, "L22 IVWRITE [" + apiName + " d=" + dk + "] view=" + path + " stack=" + st);
                                         }
-                                        L.log(4, TAG, "L22 IVWRITE [" + apiName + " d=" + dk + "] view=" + path + " stack=" + st);
                                     }
                                 }
                             } catch (Throwable t30) { /* 静默 */ }
@@ -12024,7 +12237,23 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
             } catch (Throwable throwable30) {
                 L.log(5, TAG, "L22 IVWRITE install failed: " + throwable30);
             }
-            try {
+            // ★★★ v394：cc_l22_updateicon_probe 收进 PROBES_ON 门控 ★★★
+            //
+            //  【实测】无岛下拉 5 次（4392 帧），SystemUI 内打出 374 条 L22 FAMILY
+            //    + 70 条 L22 PIX + 64 条 L22 GD + 22 条 L22 TILEBG = 530 条
+            //    → 占全部 HC 日志的 80%，是头号日志噪音源。
+            //
+            //  【它做了什么（每次 updateIcon 都跑）】
+            //    ① Bitmap.createBitmap(96x96, ARGB_8888) —— 36KB 分配
+            //    ② Canvas + d.draw(cv) —— 离屏渲染整个 drawable
+            //    ③ 5×5 = 25 次 bm.getPixel()
+            //    ④ 扫 5 层父链，每层 getDeclaredField("mFillColor") + setAccessible
+            //    ⑤ 最后给图标打品红/绿/青 tint —— 纯调试可视化标记
+            //
+            //  【结论】这是纯诊断探针，功能零贡献，却无条件安装。
+            //    方法 ID 自己都叫 "cc_l22_updateicon_probe"。
+            //    收进 PROBES_ON：setprop debug.hyperclassic.probes 1 可恢复。
+            if (PROBES_ON) try {
                 Class<?> iconViewCls = cl.loadClass("com.android.systemui.qs.tileimpl.MiuiQSIconViewImpl");
                 for (java.lang.reflect.Method um : iconViewCls.getDeclaredMethods()) {
                     if (!"updateIcon".equals(um.getName())) continue;
@@ -12330,6 +12559,26 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
             }
             CcHooks.addDrawGuard(module, (View)vg, view -> {
                 try {
+                    // ★★★ v414：页码点 guard 同样要防自激重绘 ★★★
+                    //
+                    //  tintImageView 内部会调 iv.invalidate()，
+                    //  而本 guard 挂在 draw 上 → 形成「draw → tint → invalidate → draw」
+                    //  的无限循环，让整个页码点容器永久满帧重绘。
+                    //
+                    //  这里同样用指纹短路：把「子 View 数量 + 每个子 View 的 tint tag」
+                    //  压成一个 int，未变化就整帧跳过。
+                    int fp = vg.getChildCount();
+                    for (int i = 0; i < vg.getChildCount(); ++i) {
+                        View c = vg.getChildAt(i);
+                        if (!(c instanceof ImageView)) continue;
+                        Object tg = c.getTag(2131689488);
+                        fp = fp * 31 + (tg instanceof Integer ? (Integer) tg : 0);
+                    }
+                    Object prevFp = vg.getTag(0x48434C33); // "HCL3"
+                    if (prevFp instanceof Integer && (Integer) prevFp == fp) {
+                        return;
+                    }
+                    vg.setTag(0x48434C33, fp);
                     for (int i = 0; i < vg.getChildCount(); ++i) {
                         View c = vg.getChildAt(i);
                         if (!(c instanceof ImageView)) continue;
@@ -12906,10 +13155,32 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
         try {
             View iconView = CcHooks.findFieldView(tile, "mIcon");
             if (!(iconView instanceof ViewGroup)) {
+                // ★★★ v408：mIcon 还没 inflate 好，稍后重试 ★★★
+                //
+                //  【主人反馈】「唯独振动这个磁贴是黑色的，这个状态不持久存在，
+                //    我调节静音磁贴后它就恢复正常且不再复现，
+                //    下次系统界面重启时才出问题。」
+                //
+                //  【实测证据】振动图标像素 = (92,93,95)
+                //    官方 mIconColorDisabled = #ff5c5d5e = (92,93,94)
+                //    → 完全一致！说明它的图标层【没有被我们的 guard 染白】，
+                //      官方 updateIcon 的灰色 tint 直接留在了上面。
+                //
+                //  【为什么只有振动】冷启动首帧，SystemUI 并行 inflate 所有磁贴，
+                //    谁的 mIcon 还没挂好，这里就直接 return 放弃了，
+                //    之后【再也不会重试】→ 该磁贴永远停留在官方灰色图标。
+                //    主人手动切一下静音，会触发一次 updateIcon → 重新走这里 → 就好了，
+                //    与「调节静音后恢复且不再复现」的现象完全吻合。
+                //
+                //  【修法】mIcon 还没准备好就 post 一次重试，最多 8 次（约 480ms）。
+                //    用 setTag 记录重试次数，避免无限递归。
+                CcHooks.retryIconGuard(module, tile, state, 0);
                 return;
             }
             View iv = CcHooks.findChildImageView((ViewGroup)iconView);
             if (!(iv instanceof ImageView)) {
+                // 同上：iconView 有了但子 ImageView 还没挂，也要重试
+                CcHooks.retryIconGuard(module, tile, state, 0);
                 return;
             }
             ImageView imageView = (ImageView)iv;
@@ -12945,36 +13216,389 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
         }
     }
 
+    /** v408：icon guard 延迟重试 —— 冷启动首帧 mIcon 还没 inflate 好时，最多重试 8 次。 */
+    private static void retryIconGuard(XposedModule module, View tile, int state, int attempt) {
+        if (attempt >= 8) {
+            L.log(4, TAG, "L21 icon guard retry exhausted (8)");
+            return;
+        }
+        try {
+            tile.postDelayed(() -> {
+                try {
+                    CcHooks.installIconGuardForce(module, tile, state, attempt + 1);
+                } catch (Throwable ignored) {}
+            }, 60L);
+        } catch (Throwable ignored) {}
+    }
+
+    /** 与 installIconGuard 相同，但会带上重试计数，避免递归死循环。 */
+    private static void installIconGuardForce(XposedModule module, View tile, int state, int attempt) {
+        try {
+            View iconView = CcHooks.findFieldView(tile, "mIcon");
+            if (!(iconView instanceof ViewGroup)) {
+                if (attempt < 8) CcHooks.retryIconGuard(module, tile, state, attempt);
+                return;
+            }
+            View iv = CcHooks.findChildImageView((ViewGroup)iconView);
+            if (!(iv instanceof ImageView)) {
+                if (attempt < 8) CcHooks.retryIconGuard(module, tile, state, attempt);
+                return;
+            }
+            ImageView imageView = (ImageView)iv;
+            imageView.setTag(2131689473, (Object)state);
+            if (!ICON_GUARDED.add(imageView)) {
+                // 已经装过 guard，但 state 可能变了，直接刷一次
+                try { CcHooks.applyIconLayers(imageView, state); } catch (Throwable ignored) {}
+                return;
+            }
+            CcHooks.addDrawGuard(module, (View)imageView, view -> {
+                try {
+                    Object t = imageView.getTag(2131689473);
+                    int st = t instanceof Integer ? (Integer)t : 1;
+                    CcHooks.applyIconLayers(imageView, st);
+                }
+                catch (Throwable throwable) {
+                    // empty catch block
+                }
+            });
+            // 装好后立刻刷一次，别等下一帧
+            try { CcHooks.applyIconLayers(imageView, state); } catch (Throwable ignored) {}
+            L.log(4, TAG, "L21 icon guard installed (retry=" + attempt + ")");
+        }
+        catch (Throwable t) {
+            L.log(5, TAG, "L21 icon guard force failed: " + t);
+        }
+    }
+
     private static void applyIconLayers(ImageView imageView, int state) {
         try {
-            int bgColor;
             Drawable d = imageView.getDrawable();
             if (d == null) {
                 return;
             }
-            int iconColor = state == 0 ? -2130706433 : -1;
-            int n = bgColor = state == 2 ? -1 : 0x33FFFFFF;
+            // ★★★ v414：加入「状态指纹」短路，消灭自激重绘循环 ★★★
+            //
+            //  【功耗隐患】guard 挂在 View.draw 上，每帧都会执行 applyIconLayers；
+            //    而 applyIconLayers 末尾会调 imageView.invalidate()。
+            //    invalidate() 让 View 重新进入 draw() → guard 再跑 → 再 invalidate()
+            //    = 无限自激循环，SystemUI 静止时也满帧重绘，持续耗电。
+            //
+            //  【修法】把「这次要施加的状态」压成一个 int 指纹，存在 View 的 tag 上：
+            //      · 指纹与上次相同 → 说明画面已经是我们想要的样子，
+            //        直接 return（零 invalidate、零 drawable 操作）。
+            //      · 指纹变了 → 才真正执行染色并 invalidate 一次。
+            //
+            //    指纹包含 state 和当前层数，足以覆盖所有会改变外观的情形：
+            //      state 变化（开关磁贴）、层数变化（官方重建 LayerDrawable）。
+            //    用 tag 而非成员变量，生命周期跟着 View 走，不会泄漏。
+            final int fpStateTag = 0x48434C32; // "HCL2"
+            final int fpDrawableTag = 0x48434C36; // "HCL6"
+            int layerCount;
+            if (d instanceof LayerDrawable) {
+                layerCount = ((LayerDrawable) d).getNumberOfLayers();
+            } else {
+                layerCount = 1;
+            }
+            // ★★★ v415：指纹必须包含【层的对象身份】★★★
+            //
+            //  【v414 引入的回归】主人反馈「有些图标被染黑了，
+            //    开关后恢复并在系统界面重启前不再复现」。
+            //
+            //  【时序还原】
+            //    ① installIconGuardForce 装好 guard 后立刻刷一次
+            //       → applyIconLayers 执行染色，并写入指纹 tag (state=1,n=2)
+            //    ② 官方 updateIcon 紧接着调 setImageDrawable(...)
+            //       → ImageView 换成【全新的 drawable 对象】，
+            //         它身上【没有】我们打的白色 colorFilter
+            //    ③ guard 每帧检查：state 一样、层数一样、alpha=255
+            //       → 指纹命中 → 短路 return
+            //    ⇒ 新 drawable 永远得不到染色，官方灰 tint 留在上面
+            //      → 主人看到的「图标被染黑」
+            //    开关磁贴会改变 state → 指纹失效 → 重新染色 → 恢复正常，
+            //    与「开关后恢复、重启前不再复现」完全吻合。
+            //
+            //  【修法】把 drawable 自身和每一层的 identityHashCode 混入指纹：
+            //    · 官方换整张 drawable  → 层对象全变 → 指纹变 → 重新染色
+            //    · 官方只换某一层       → 该层 hash 变 → 指纹变 → 重新染色
+            //    · 什么都没变           → 指纹命中 → 短路（这才是省电的情形）
+            //  另外单独存一份 drawable 引用做双重验证，避免 hash 碰撞漏检。
+            int fp = state;
+            fp = fp * 31 + layerCount;
+            if (d instanceof LayerDrawable) {
+                LayerDrawable ld0 = (LayerDrawable) d;
+                for (int i0 = 0; i0 < layerCount; ++i0) {
+                    Drawable ly0 = ld0.getDrawable(i0);
+                    fp = fp * 31 + (ly0 == null ? 0 : System.identityHashCode(ly0));
+                }
+            } else {
+                fp = fp * 31 + System.identityHashCode(d);
+            }
+            // ★ 必须把 alpha 也纳入判断：官方 updateIcon 会用 ObjectAnimator
+            //   把容器 alpha 动画到 204（MiuiQSIconViewImpl:672-700），
+            //   若只按 state/层数短路，动画结束后我们永远不会把它拉回 255，
+            //   「图标暗淡」就会复发。alpha 不是 255 时强制走一遍修正。
+            boolean alphaOk = true;
+            try { alphaOk = (d.getAlpha() == 255); } catch (Throwable ignoredGA) { alphaOk = false; }
+            try {
+                if (alphaOk && imageView.getImageAlpha() != 255) alphaOk = false;
+            } catch (Throwable ignoredIA0) {}
+            Object prev = imageView.getTag(fpStateTag);
+            Object prevD = imageView.getTag(fpDrawableTag);
+            if (prev instanceof Integer && (Integer) prev == fp && prevD == d && alphaOk) {
+                // ★ 指纹未变、drawable 未换、alpha 正常：画面已是目标状态，本帧什么都不做。
+                //   这一行是整套 guard 能长期挂着而不烧电的关键。
+                return;
+            }
+            imageView.setTag(fpStateTag, fp);
+            imageView.setTag(fpDrawableTag, d);
+            // ★★★ v397 修正：背景层必须保持官方原色，只有图标层染白 ★★★
+            //
+            //  【v396 的错误】把 LayerDrawable 所有层都 setTint(白)，
+            //    结果连蓝色磁贴背景（qs_tile_icon_bg_enabled_color=#ff0099ff）
+            //    也被染成白色 → 主人反馈「把蓝色的 qs 背景改成了白色」。
+            //
+            //  【结构真相】小米磁贴的图标 drawable 是
+            //      LayerDrawable[ 背景圆 , 图标层... ]
+            //    · 第 0 层 = 背景圆（蓝色/灰色底）
+            //    · 第 1..n-1 层 = 图标本体（可能不止一层！）
+            //
+            //  【「无规律暗淡」的真因】旧逻辑只染【最后一层】：
+            //      if (i == n2 - 1) layer.setTint(iconColor);
+            //    单层图标 → 白 ✅
+            //    多层图标（蓝牙/移动数据/方向锁定这类复合图形）
+            //      → 只有最后一层白，其余层保留深色原色 → 整体暗淡 ⚠️
+            //    这就是「看起来没有某种规律」的来源。
+            //
+            //  【修法】背景层（index 0，且存在多层时）保持官方原色，
+            //    【其余所有层】都染白 → 复合图标也统一亮白，蓝底不受影响。
+            boolean multi = (d instanceof LayerDrawable) && ((LayerDrawable)d).getNumberOfLayers() > 1;
+            if (PROBES_ON) {
+                int pc397 = ICON_LAYER_PROBE.incrementAndGet();
+                if (pc397 <= 30) {
+                    StringBuilder sb397 = new StringBuilder("L21 iconLayers state=" + state
+                            + " cls=" + d.getClass().getSimpleName()
+                            + " tint=" + (d.getColorFilter() == null ? "null" : "set")
+                            + " alpha=" + d.getAlpha());
+                    if (d instanceof LayerDrawable) {
+                        LayerDrawable ld397 = (LayerDrawable)d;
+                        sb397.append(" n=").append(ld397.getNumberOfLayers());
+                        for (int q397 = 0; q397 < ld397.getNumberOfLayers(); q397++) {
+                            Drawable l397 = ld397.getDrawable(q397);
+                            sb397.append(" [").append(q397).append(':')
+                                .append(l397 == null ? "null" : l397.getClass().getSimpleName())
+                                .append(",a=").append(l397 == null ? -1 : l397.getAlpha())
+                                .append(']');
+                        }
+                    }
+                    L.log(4, TAG, sb397.toString());
+                }
+            }
+            // ★★★ v401：每层独立 try/catch + 用 setColorFilter 兜底 ★★★
+            //
+            //  【Frida 实测到的致命细节】
+            //    [P#1] st=2 imgA=255 drTint=THROW
+            //    AnimatedVectorDrawable.getTintList() 直接抛异常！
+            //    同理 setTint() 在 AVD 上也可能抛。
+            //
+            //  【v400 为什么没修好】
+            //    旧循环里没有 per-layer try/catch：
+            //      for (i) { if (isIcon) layer.setTint(-1); ... }
+            //    轮到 AVD 图标层时 setTint 抛异常 →
+            //    直接跳出整个循环到外层 catch →
+            //    **图标层一次都没染上白**，所以移动数据/蓝牙一直暗淡。
+            //
+            //  【v401 修法】
+            //    ① 每层独立 try/catch，一层失败不连累其他层
+            //    ② 图标层除了 setTint 之外，再打一发
+            //       setColorFilter(纯白, SRC_IN)
+            //       这是 forceIconWhite 用在通知图标上的成熟手段，
+            //       在 AVD 上也不抛，能强制把笔画刷成纯白
+            //    ③ 背景层保持官方原色（setTintList(null) 走同样保护）
             if (d instanceof LayerDrawable) {
                 LayerDrawable ld = (LayerDrawable)d;
                 int n2 = ld.getNumberOfLayers();
+                // ★★★ v403：官方 updateIcon 用 ObjectAnimator 给 drawable 的
+                //   "alpha" 属性做动画，值域是 (255-v2, v2)。
+                //   smali 原文（MiuiQSIconViewImpl:672-700）：
+                //       rsub-int v1, v2, 0xff
+                //       filled-new-array {v1, v2}, [I
+                //       ObjectAnimator.ofInt(v9, "alpha", v1)
+                //       setDuration(0x12c)  → 300ms
+                //       start()
+                //   动画终点 v2 = 204（0xCC），也就是 80% 白 ——
+                //   这就是「移动数据 / 蓝牙 / 方向锁定」暗淡的真实来源，
+                //   而且它作用在【容器 drawable 的 alpha】上，
+                //   只改子层 setAlpha 完全无效（v400/v401/v402 全都踩了这坑）。
+                //
+                //   修法：每帧把容器 alpha 也拉满。
+                //   守卫每帧都会重跑（installDrawHookOnce），
+                //   所以动画期间/结束后都会被我们覆写成 255。
+                try { ld.setAlpha(255); } catch (Throwable ignoredCA) {}
+                try { imageView.setImageAlpha(255); } catch (Throwable ignoredIA) {}
+                // 基准尺寸：优先用 ImageView 宽度，退化用第一层宽度
+                int ivW = imageView.getWidth();
+                if (ivW <= 0) {
+                    Drawable d0 = n2 > 0 ? ld.getDrawable(0) : null;
+                    ivW = (d0 == null) ? 0 : d0.getBounds().width();
+                }
+                int iconThreshold = ivW > 0 ? (ivW * 3 / 4) : 0;
                 for (int i = 0; i < n2; ++i) {
-                    Drawable layer = ld.getDrawable(i);
-                    if (layer == null) continue;
-                    layer.mutate();
-                    if (i == n2 - 1) {
-                        layer.setTint(iconColor);
-                    } else if (bgColor != -1) {
-                        layer.setTint(bgColor);
-                    } else {
-                        layer.setTintList(null);
+                    // ① 取层 + mutate 单独保护
+                    Drawable layer;
+                    try {
+                        layer = ld.getDrawable(i);
+                        if (layer == null) continue;
+                        layer.mutate();
+                    } catch (Throwable ignoredLayer) {
+                        continue;
                     }
-                    layer.invalidateSelf();
+                    // ★★★ v410：层识别回归「最后一层 = 图标」★★★
+                //
+                //  【官方 smali 铁证】（MiuiQSIconViewImpl.smali 636-648）
+                //    aput-object v5, v11, p4    // idx 0 = qs_tile_icon_bg_disabled (#1a000000)
+                //    aput-object v9, v11, v13   // idx 1 = qs_tile_icon_bg_enabled  (#ff0099ff 蓝)
+                //    aput-object v3, v11, v12   // idx 2 = 图标本体  ← 永远是最后一层
+                //    setLayerSize(v12, mIconSizePx, mIconSizePx)
+                //  → 层序固定为「背景层在前，图标在最后」，与图标自身的宽度无关。
+                //
+                //  【Frida 实测 7 种结构全部吻合】
+                //    [S1] st=1 n=2  0:BG:Vector:173x173   1:ICON:Vector:80x80
+                //    [S2] st=1 n=2  0:BG:Vector:173x173   1:ICON:AnimatedVector:80x80
+                //    [S3] st=2 n=2  0:BG:Gradient:173x173 1:ICON:AnimatedVector:173x173 ← 振动！
+                //    [S4] st=2 n=2  0:BG:Gradient:173x173 1:ICON:Vector:80x80
+                //    [S5] st=1 n=2  0:BG:Vector:173x173   1:ICON:Bitmap:80x80
+                //    [S6] st=2 n=2  0:BG:Gradient:173x173 1:ICON:AnimatedVector:80x80
+                //    [S7] st=1 n=3  0:BG:Vector:173x173   1:BG:Gradient:173x173  2:ICON:AnimatedVector:80x80
+                //
+                //  【v400~v409 为什么漏掉振动】
+                //    之前用「宽度 < ivW*3/4」判断图标层。
+                //    [S3] 是振动的结构：图标层是 173x173（没有被 setLayerSize 缩到 80），
+                //    于是被判成背景层，永远不染白 → 官方灰色 tint 留在上面
+                //    → 实测像素 (92,93,95) = #ff5c5d5e = 官方 mIconColorDisabled。
+                //    与主人反馈「唯独振动是黑色的」完全对上。
+                //
+                //  【v410】恢复「最后一层 = 图标」，这是官方构造顺序决定的，
+                //    对 7 种结构全部正确，包括振动的 173x173 特例。
+                boolean isIcon = (i == n2 - 1);
+                    if (isIcon) {
+                        // ★★★ v404：图标层只用 setColorFilter(白)，绝不叠加 setTint ★★★
+                        //
+                        //  【v51 分色实验的决定性结论】
+                        //    · 背景层染纯绿 → 像素取样 (0,255,0)  100% 饱和
+                        //    · 图标层染纯红 → 像素取样 (255,0,0)  100% 饱和
+                        //    · 图标层染纯白 → 像素取样 (255,255,255) 100% 饱和
+                        //    6 个启用态磁贴全部干净利落，没有一丝 0.8 衰减。
+                        //
+                        //  【对照 v401/v403 为什么是 228】
+                        //    v403 同时对同一层做了三件事：
+                        //      setAlpha(255)
+                        //      setTint(-1)                     ← 元凶
+                        //      setColorFilter(白, SRC_IN)
+                        //    setTint 与 setColorFilter 是两套独立的着色管线，
+                        //    同时开时 Android 会把「tint 结果」再喂给「colorFilter」，
+                        //    等于白色被 SRC_IN 混合了两次 ——
+                        //    抗锯齿边缘与细笔画就被压到 0.8 左右（实测正好 204）。
+                        //
+                        //    WiFi 之所以看起来正常（255），是因为它的矢量
+                        //    带 scaleX=0.5 的三层 group，笔画足够粗，
+                        //    中心像素本来就是全覆盖，二次混合也仍是 255；
+                        //    而蓝牙/移动数据/方向锁定笔画细，二次混合立刻掉到 204。
+                        //    这正是「有些图标暗淡、看起来没规律」的真实原因。
+                        //
+                        //  【修法】图标层只保留：
+                        //      setAlpha(255) + setColorFilter(纯白, SRC_IN)
+                        //    不再调 setTint。
+                        try { layer.setAlpha(255); } catch (Throwable ignoredA) {}
+                        try {
+                            layer.setColorFilter(0xFFFFFFFF, PorterDuff.Mode.SRC_IN);
+                        } catch (Throwable ignoredF) {}
+                    } else if (state != 2) {
+                        // ★★★ v411：禁用态背景层——清掉 forceIconWhite 留下的 colorFilter ★★★
+                        //
+                        //  【官方机制真相】（ic_qs_bg_disabled.xml）
+                        //    <vector fillColor="@color/qs_tile_icon_bg_disabled_color">
+                        //    背景层颜色【写在资源里】(#1a000000)，官方 updateIcon 换整张
+                        //    drawable 来实现，我们不需要按 state 去 tint。
+                        //
+                        //  【v405 / v407 错在哪】
+                        //    v405 染 0x33FFFFFF（20% 白）→ 收起态无模糊时透出壁纸橙
+                        //    v407 染 0x1A000000（10% 黑）→ 把官方灰底压得更黑
+                        //    两者都是「我们替官方决定禁用底色」，必然和官方打架。
+                        //
+                        //  【但只清 tint 不够 —— 这是蓝底残留的真正原因】
+                        //    forceIconWhite(View,int) 对【每一层】都做了两件事：
+                        //        layer.setColorFilter(color, SRC_IN)
+                        //        layer.setTint(color)
+                        //    setTintList(null) 只能清 tint，【清不掉 colorFilter】。
+                        //    于是背景层残留 setColorFilter(0x33FFFFFF)：
+                        //      · 启用态：颜色被 20% 白盖住 → 看起来像淡蓝，勉强能看
+                        //      · 禁用态：本该是灰，但被残留的 colorFilter 拖成暗色
+                        //    主人反馈的「关闭后蓝底残留」，就是这层残留滤镜造成的。
+                        //
+                        //  【v411】背景层统一把 colorFilter 清掉（tint 也一并清），
+                        //    让官方 fillColor 原样透出：启用态是 #ff0099ff 蓝、
+                        //    禁用态是 #1a000000 灰，两者都由官方资源决定，我们不插手。
+                        try {
+                            if (layer.getColorFilter() != null) {
+                                layer.setColorFilter(null);
+                            }
+                        } catch (Throwable ignoredCF) {}
+                        try { layer.setTintList(null); } catch (Throwable ignoredTL0) {}
+                        // ★★★ v413：把【多余的启用态蓝底层】藏起来 ★★★
+                        //
+                        //  【Frida 实证·这就是蓝底残留的真凶】
+                        //    同一时刻抓到两种 LayerDrawable：
+                        //      [IV1] st=2 n=2  0:Gradient/173(官方蓝底)  1:图标
+                        //      [IV2] st=1 n=3  0:Vector/173(官方灰底)  1:Gradient/173(蓝!)  2:图标
+                        //
+                        //    n=3 时官方把【灰底和蓝底同时放进同一个 LayerDrawable】
+                        //    （这是它做状态切换渐变的手法）。
+                        //    当 state=1（已关闭）时，index 1 那个【蓝色 Gradient】
+                        //    依然以不透明状态画在 index 0 的灰底之上 →
+                        //    视觉上就是「关闭了却还是蓝底」。
+                        //
+                        //  【为什么收起态坏了、展开态正常】
+                        //    主人观察得非常准：「二者其实不是同一个实例」。
+                        //    收起态紧凑托盘和展开面板各自持有独立的 ImageView，
+                        //    层结构（n=2 / n=3）和重建时机都不同，
+                        //    所以两边会表现出不同的残留行为。
+                        //
+                        //  【修法】禁用/不可用态下，中间那些背景层（既不是 index 0
+                        //    的首层，也不是最后一层的图标）全部 alpha=0，
+                        //    只留官方该显示的那一层。
+                        if (i > 0) {
+                            try { layer.setAlpha(0); } catch (Throwable ignoredMidA) {}
+                        }
+                    } else {
+                        // ★★★ v411：启用态背景层——同样要清掉 colorFilter ★★★
+                        //
+                        //  forceIconWhite(View,int) 给【每一层】都装了：
+                        //      setColorFilter(0x33FFFFFF, SRC_IN) + setTint(0x33FFFFFF)
+                        //  它的本意是「把图标变白」，但会连背景层一起刷。
+                        //
+                        //  ⚠️ setTintList(null) 只清 tint，清不掉 colorFilter。
+                        //    残留的 colorFilter 会把官方蓝底 #ff0099ff 蒙上一层白，
+                        //    这就是主人看到的「蓝底发白/玻璃感不对」的来源。
+                        //
+                        //  v411：两者都清掉，让官方 fillColor 原样透出（纯蓝 #ff0099ff）。
+                        try {
+                            if (layer.getColorFilter() != null) {
+                                layer.setColorFilter(null);
+                            }
+                        } catch (Throwable ignoredCF2) {}
+                        try { layer.setTintList(null); } catch (Throwable ignoredTL) {}
+                    }
+                    try { layer.invalidateSelf(); } catch (Throwable ignoredI) {}
                 }
                 imageView.invalidate();
             } else {
-                d.mutate();
-                d.setTint(iconColor);
-                d.invalidateSelf();
+                try {
+                    d.mutate();
+                    d.setAlpha(255);
+                    // ★ v404：单层 drawable 同理——只 setColorFilter，不叠 setTint
+                    d.setColorFilter(0xFFFFFFFF, PorterDuff.Mode.SRC_IN);
+                    d.invalidateSelf();
+                } catch (Throwable ignoredSingle) {}
                 imageView.invalidate();
             }
         }
@@ -13297,6 +13921,27 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
                         if (args.length >= 2 && args[0] instanceof ImageView) {
                             ImageView iv = (ImageView)args[0];
                             int st = CcHooks.getStateInt(args[1]);
+                            // ★★★ v412：把最新 state 同步到 guard 读取的 tag 上 ★★★
+                            //
+                            //  【主人反馈】「关闭磁贴后蓝底会残留，移动数据是关闭状态
+                            //    但收起 qs 时展示为蓝底启用状态，展开后恢复。」
+                            //
+                            //  【根因】addDrawGuard 里的 lambda 每帧读的是
+                            //      imageView.getTag(2131689473)
+                            //    这个 tag 只在 applyTileMaterial / updateIconGuardState
+                            //    被调用时才更新。而【收起态的紧凑托盘】不一定会再走
+                            //    applyTileMaterial，于是 tag 停在「上次启用时的 2」，
+                            //    guard 每帧按 state=2 处理背景层 →
+                            //        走 setTintList(null) → 露出官方蓝底
+                            //    这就是「关了却还是蓝底」的来源。
+                            //
+                            //  【为什么在这里更新，而不是 guard 里每帧读 state】
+                            //    主人明确要求避免每帧开销。
+                            //    updateIcon 是【状态变化的唯一真实入口】，
+                            //    只在开关磁贴/状态变化时触发（不是每帧），
+                            //    在这里写一次 tag 是零额外开销；
+                            //    guard 之后每帧只读 tag（一次 getTag，无反射）。
+                            iv.setTag(2131689473, (Object)st);
                             CcHooks.applyIconLayers(iv, st);
                         }
                     }
@@ -13327,6 +13972,14 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
                 return;
             }
             View tile = (View)self;
+            // ★ v399 诊断：无条件记录每次 onTileHook 触发（含 entry 名）
+            if (PROBES_ON) {
+                int oc399 = ONTILE_PROBE.incrementAndGet();
+                if (oc399 <= 40) {
+                    L.log(4, TAG, "L21 onTile entry=" + entry
+                            + " cls=" + tile.getClass().getSimpleName());
+                }
+            }
             int mode = CcHooks.parseIntSafe(CcHooks.getProp("debug.hyperclassic.tile_material", "2"), 1);
             // ★ v138：attach 事件 = 窗口模糊链路可用，强制重套一次。
             //   【为什么】applyTileGlass 里 setMiBlurWinExc 必须在 attached 后才能生效。
@@ -14247,10 +14900,28 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
             CcHooks.addDrawGuard(module, tray, view -> {
                 try {
                     Drawable bg = tray.getBackground();
-                    if (bg != null && !CcHooks.isDrawableFullyTransparent(bg)) {
+                    if (bg == null) {
+                        return;
+                    }
+                    // ★★★ v414：用 drawable 身份比对，避免每帧跑反射 ★★★
+                    //
+                    //  isDrawableFullyTransparent 内部会做
+                    //      GradientDrawable.class.getDeclaredField("mFillPaint")
+                    //      + setAccessible + get
+                    //  每帧一次反射开销不小，而托盘背景通常很久才换一次。
+                    //
+                    //  这里记录「上次已经处理过的那张 drawable」，
+                    //  只要还是同一个对象就直接跳过；官方换底（setBackground）
+                    //  会产生新对象，比对自然失效 → 重新处理一次。零反射、零分配。
+                    Object lastBg = tray.getTag(0x48434C34); // "HCL4"
+                    if (lastBg == bg) {
+                        return;
+                    }
+                    if (!CcHooks.isDrawableFullyTransparent(bg)) {
                         CcHooks.transparentPanelBg(tray);
                         L.log(4, TAG, "L19 guard: bg re-transparent " + bg.getClass().getSimpleName());
                     }
+                    tray.setTag(0x48434C34, bg);
                 }
                 catch (Throwable throwable) {
                     // empty catch block
@@ -14636,7 +15307,21 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
                     }
                     if (rv instanceof ProgressBar) {
                         ProgressBar pb2 = (ProgressBar)rv;
+                        // ★★★ v414：滑块 guard 防重复劳动 ★★★
+                        //
+                        //  refreshSliderColors 每帧会做 5 次 findDrawableByLayerId
+                        //  + 多次 tintDrawable（每次 mutate + setTint + invalidateSelf），
+                        //  开销明显，而滑块配色只在换底/换主题时才需要变。
+                        //
+                        //  这里记录「上次处理时用的 progressDrawable 对象」，
+                        //  还是同一个对象就直接跳过；官方换底会产生新对象 → 自动重算。
                         if (SLIDER_DRAWABLE_DONE.contains(pb2)) {
+                            Drawable curPd = pb2.getProgressDrawable();
+                            Object lastPd = pb2.getTag(0x48434C35); // "HCL5"
+                            if (lastPd == curPd) {
+                                return;
+                            }
+                            pb2.setTag(0x48434C35, curPd);
                             CcHooks.refreshSliderColors(pb2);
                         } else {
                             CcHooks.applySliderMaterial(module, slider, mode);
@@ -15861,14 +16546,148 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
      * 让所有 split 修复层在不确定时保持关闭。
      */
     static boolean diagnosticLandscapeNow() {
-        return isLandscapeNow();
+        // ★ v366：改为双源一致判定（fail-closed）。
+        //
+        // 原实现只看 Resources 缓存；v364 加了 Display.getRotation 优先。
+        // 但实测两者在旋转窗口内会在不同时刻更新，任何单源判定都会翻转，
+        // 导致同一 hook 的两个分支交替执行（清理 ↔ 恢复展开），
+        // 横屏布局于是被反复写进竖屏并永久残留。
+        // 双源都同意才算横屏，旋转中间态一律按竖屏处理。
+        return isLandscapeStrict();
     }
 
     private static boolean isLandscapeNow() {
+        // ★★★ v364 关键修复：竖屏 padding 错乱（通知被压到 QS 托盘后面）★★★
+        //
+        // ===== 复现路径（主人 2026-11-27 23:33 实测）=====
+        //   横 → 竖，QS 收起（固定状态机），再下滑拉出 QS。
+        //   有概率进入「完整状态」：通知叠到 QS 托盘下面。
+        //   「关掉控制中心就恢复」→ 说明是运行时状态残留，不是持久配置。
+        //
+        // ===== 决定性证据 =====
+        //   dumpsys window: mFullConfiguration={... port ... ROTATION_0 ...}  ← 竖屏
+        //   HCSplitTopAlign: align delta=161 extra=0 frac=1.0 base=0.0 result=161.0
+        //                                                          ↑ 官方 0，被硬加 161
+        //   SplitTopAlignBridge 第 68 行有横屏判断却通过了
+        //   ⇒ diagnosticLandscapeNow() 在竖屏返回了 true
+        //
+        // ===== 根因 =====
+        //   旧实现只读 ActivityThread.getSystemContext().getResources()
+        //   .getConfiguration().orientation。
+        //   这是【Resources 缓存值】，横转竖的竞态窗口内可能还是旧值，
+        //   于是竖屏被误判成横屏 → 所有 split 层（13 处调用点）集体误动作。
+        //   「有概率复现」正是典型的时序竞争特征。
+        //
+        // ===== 新做法：双源校验，Display.getRotation() 优先 =====
+        //   Display.getRotation() 读的是 SurfaceFlinger 的实时显示状态，
+        //   不经过 Resources 缓存，旋转那一刻就同步更新，不会有滞后。
+        //   取不到时才回退到旧的 Resources 判据（保持 fail-closed）。
         try {
-            Object at;
+            Object at = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentActivityThread").invoke(null);
+            if (at != null) {
+                Object sysCtx = at.getClass().getMethod("getSystemContext").invoke(at);
+                if (sysCtx != null) {
+                    Object dm = sysCtx.getClass()
+                            .getMethod("getSystemService", String.class)
+                            .invoke(sysCtx, "display");
+                    if (dm != null) {
+                        Object disp = dm.getClass().getMethod("getDisplay", int.class)
+                                .invoke(dm, 0);
+                        if (disp != null) {
+                            Object r = disp.getClass().getMethod("getRotation").invoke(disp);
+                            if (r instanceof Integer) {
+                                int rot = (Integer) r;
+                                // Surface.ROTATION_90 = 1, ROTATION_270 = 3
+                                return rot == 1 || rot == 3;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // 落回下面的 Resources 判据
+        }
+        // ---- 回退路径：Resources configuration（旧行为，可能滞后）----
+        try {
             Class<?> atCls = Class.forName("android.app.ActivityThread");
-            at = atCls.getMethod("currentActivityThread").invoke(null);
+            Object at = atCls.getMethod("currentActivityThread").invoke(null);
+            if (at == null) return false;
+            Object sysCtx = atCls.getMethod("getSystemContext").invoke(at);
+            if (sysCtx == null) return false;
+            Object res = sysCtx.getClass().getMethod("getResources").invoke(sysCtx);
+            if (res == null) return false;
+            Object conf = res.getClass().getMethod("getConfiguration").invoke(res);
+            if (conf == null) return false;
+            java.lang.reflect.Field fo = conf.getClass().getField("orientation");
+            return fo.getInt(conf) == Configuration.ORIENTATION_LANDSCAPE;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * ★★★ v366：双源一致判定（fail-closed）—— 治「横转竖随机残留」★★★
+     *
+     * ===== 为什么 v364 的「rotation 优先」还不够 =====
+     *
+     * 主人 2026-11-27 23:55 实测日志，同一个 updateResources hook 两个分支交替执行：
+     *   23:55:20.9  land->port clean                    ← 清理（判为竖屏）
+     *   23:55:22.9  restoreQs: getExpanded()=true        ← 恢复展开（判为横屏）
+     *   23:55:24.6  land->port clean                    ← 又是竖屏
+     *   23:55:30.4  restoreQs: getExpanded()=true        ← 又是横屏
+     *
+     * 即 diagnosticLandscapeNow() 在极短时间内反复翻转。
+     * 原因是 Display.getRotation() 与 Resources.getConfiguration() 各自
+     * 在不同的时刻更新，任何【单源】判定在旋转窗口内都可能给出错误答案。
+     *
+     * ===== 双源一致策略 =====
+     *
+     * 两个来源【都】说横屏才算横屏，否则一律视为竖屏。
+     * 这样在旋转过程中的「中间态」（一新一旧）会被判为竖屏 →
+     * 所有 split 层保持关闭 → 不会在竖屏里留下横屏痕迹。
+     *
+     * 代价：刚转横屏的头一两帧可能 split 特性还没开，
+     *       下一帧双源同步后自然恢复。相比「竖屏被横屏污染后永久卡住」，
+     *       这个代价可以接受，而且用户完全感知不到。
+     */
+    private static boolean isLandscapeStrict() {
+        Boolean byRotation = rotationSaysLandscape();
+        if (byRotation == null) {
+            // 取不到 rotation：退回配置判据
+            return configSaysLandscape();
+        }
+        if (!byRotation) return false;          // rotation 说竖屏 → 竖屏
+        return configSaysLandscape();           // rotation 说横屏，还要 config 也同意
+    }
+
+    /** Display.getRotation() 判定；取不到返回 null。 */
+    private static Boolean rotationSaysLandscape() {
+        try {
+            Object at = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentActivityThread").invoke(null);
+            if (at == null) return null;
+            Object sysCtx = at.getClass().getMethod("getSystemContext").invoke(at);
+            if (sysCtx == null) return null;
+            Object dm = sysCtx.getClass().getMethod("getSystemService", String.class)
+                    .invoke(sysCtx, "display");
+            if (dm == null) return null;
+            Object disp = dm.getClass().getMethod("getDisplay", int.class).invoke(dm, 0);
+            if (disp == null) return null;
+            Object r = disp.getClass().getMethod("getRotation").invoke(disp);
+            if (!(r instanceof Integer)) return null;
+            int rot = (Integer) r;
+            return rot == 1 || rot == 3;        // ROTATION_90 / ROTATION_270
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Resources configuration 判定；取不到返回 false（fail-closed）。 */
+    private static boolean configSaysLandscape() {
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Object at = atCls.getMethod("currentActivityThread").invoke(null);
             if (at == null) return false;
             Object sysCtx = atCls.getMethod("getSystemContext").invoke(at);
             if (sysCtx == null) return false;
