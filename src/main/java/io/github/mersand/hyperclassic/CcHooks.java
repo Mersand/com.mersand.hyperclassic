@@ -1477,6 +1477,8 @@ public final class CcHooks {
             L.always(TAG, "L8 HunProbe OK (HUN geometry probe)");
             // ★ v355：HUN 横滑修复层（玻璃跟随 + 图标不反向）
             HunProbe.installHunFix(module, cl);
+            // ★ v444：HUN 收回动画逐帧追踪（只读诊断，定位"直接消失"）
+            HunProbe.installDismissTrace(module, cl);
             // ★ v356：HUN 顶部留白修复（横屏别压状态栏）
             HunProbe.installPaddingFix(module, cl);
         } catch (Throwable t) {

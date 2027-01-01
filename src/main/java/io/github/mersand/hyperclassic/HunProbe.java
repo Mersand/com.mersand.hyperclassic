@@ -396,6 +396,196 @@ final class HunProbe {
     }
 
     // ==============================================================
+    // ③.5 HUN 收回动画逐帧追踪（v444-trace，只读）
+    // ==============================================================
+
+    /** setTranslationY 追踪限流计数（全局，收回动画并发极低）。 */
+    private static final AtomicInteger DISMISS_TY_CNT = new AtomicInteger();
+
+    /**
+     * 追踪「HUN 收回时视图到底怎么动的」。
+     *
+     * 背景：旧分析把 isHeadsUpAnimatingAway=true 持续 ~420ms 当成「完整上滑动画」，
+     * 但状态机时长 ≠ 真实位移。主人反馈 QQ/微信等通知收回时「直接消失而不是上滑离屏」，
+     * 而 HC 标准测试通知有完整动画。本探针用三路数据回答差异：
+     *   ① setHeadsUpAnimatingAway(Z) 状态翻转 + 当时几何；
+     *   ② ExpandableNotificationRow.setTranslationY(F) 的真实调用值（官方是否用 Y 位移驱动）；
+     *   ③ 状态翻转后 ~1s 内逐帧采样 row / 背景 / 父容器 / mPrivateLayout 的
+     *      top/y/translationY/alpha/height/visibility/attached，定位视觉消失的真实载体
+     *      （是 row 上滑、alpha 淡出、高度/裁剪瞬变、被 detach，还是父容器/岛窗口在动）。
+     *
+     * 只读：不修改任何参数、不写任何官方字段。
+     */
+    static void installDismissTrace(XposedModule module, ClassLoader cl) {
+        try {
+            final Class<?> rowCls = Class.forName(
+                    "com.android.systemui.statusbar.notification.row.ExpandableNotificationRow",
+                    false, cl);
+
+            final Field awayField = findField(rowCls, "mHeadsupDisappearRunning");
+            final Field privateLayoutField = findField(rowCls, "mPrivateLayout");
+
+            // ---- ① 状态翻转 + 启动逐帧采样 ----
+            Method setAway = rowCls.getMethod("setHeadsUpAnimatingAway", Boolean.TYPE);
+            setAway.setAccessible(true);
+            module.hook(setAway)
+                    .setId("hc_hun_dismiss_away")
+                    .setPriority(XposedInterface.PRIORITY_LOWEST)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            Object self = chain.getThisObject();
+                            boolean away = Boolean.TRUE.equals(chain.getArg(0));
+                            if (!(self instanceof View)) return result;
+                            final View row = (View) self;
+                            if (away) {
+                                L.always(TAG, "DISMISS begin key=" + hunKey(row)
+                                        + " row=" + traceGeom(row)
+                                        + " parent=" + traceGeom(parentView(row))
+                                        + " bg=" + traceGeom(findBackground(row))
+                                        + " pl=" + traceGeom(readChildView(row, privateLayoutField)));
+                                startDismissSampler(row, awayField, privateLayoutField);
+                            } else {
+                                L.always(TAG, "DISMISS end   key=" + hunKey(row)
+                                        + " row=" + traceGeom(row)
+                                        + " parent=" + traceGeom(parentView(row))
+                                        + " bg=" + traceGeom(findBackground(row)));
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return result;
+                    });
+
+            // ---- ② setTranslationY 真实调用（仅收回进行中打印，限流 80 条）----
+            Method setTY = rowCls.getMethod("setTranslationY", Float.TYPE);
+            setTY.setAccessible(true);
+            module.hook(setTY)
+                    .setId("hc_hun_dismiss_setty")
+                    .setPriority(XposedInterface.PRIORITY_LOWEST)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            Object self = chain.getThisObject();
+                            if (self instanceof View && awayField != null
+                                    && awayField.getBoolean(self)) {
+                                int n = DISMISS_TY_CNT.incrementAndGet();
+                                if (n <= 120) {
+                                    View v = (View) self;
+                                    L.always(TAG, "DISMISS setTY arg=" + chain.getArg(0)
+                                            + " curTy=" + fmt1(v.getTranslationY())
+                                            + " y=" + fmt1(v.getY())
+                                            + " h=" + v.getHeight() + " #" + n);
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return result;
+                    });
+
+            L.always(TAG, "dismissTrace installed (awayField="
+                    + (awayField != null) + " plField=" + (privateLayoutField != null) + ")");
+        } catch (Throwable t) {
+            L.always(TAG, "dismissTrace install FAILED: " + t);
+        }
+    }
+
+    /** 启动逐帧采样器：最多 60 帧(~1s)；前 8 帧无条件采（覆盖 17ms 级秒退），之后仅在 away 时采。 */
+    private static void startDismissSampler(final View row, final Field awayField,
+                                            final Field plField) {
+        try {
+            final long t0 = android.os.SystemClock.uptimeMillis();
+            final int[] frames = {0};
+            final Runnable[] holder = new Runnable[1];
+            holder[0] = new Runnable() {
+                @Override
+                public void run() {
+                    int f = ++frames[0];
+                    long dt = android.os.SystemClock.uptimeMillis() - t0;
+                    boolean away = false;
+                    try {
+                        away = awayField != null && awayField.getBoolean(row);
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        L.always(TAG, "DISMISS f" + f + " +" + dt + "ms"
+                                + " away=" + away
+                                + " row=" + traceGeom(row)
+                                + " par=" + traceGeom(parentView(row))
+                                + " bg=" + traceGeom(findBackground(row))
+                                + " pl=" + traceGeom(readChildView(row, plField)));
+                    } catch (Throwable ignored) {
+                    }
+                    if (f < 60 && (away || f < 8)) {
+                        row.postOnAnimation(this);
+                    } else {
+                        L.always(TAG, "DISMISS sampler stop f=" + f + " away=" + away);
+                    }
+                }
+            };
+            row.postOnAnimation(holder[0]);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static View parentView(View v) {
+        try {
+            Object p = v.getParent();
+            return p instanceof View ? (View) p : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static View readChildView(View row, Field f) {
+        if (f == null) return null;
+        try {
+            f.setAccessible(true);
+            Object o = f.get(row);
+            return o instanceof View ? (View) o : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static String hunKey(View row) {
+        try {
+            Method m = row.getClass().getMethod("getKey");
+            Object k = m.invoke(row);
+            return k == null ? "null" : k.toString();
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private static String traceGeom(View v) {
+        if (v == null) return "null";
+        try {
+            return v.getClass().getSimpleName()
+                    + "{l=" + v.getLeft() + " t=" + v.getTop()
+                    + " y=" + fmt1(v.getY())
+                    + " ty=" + fmt1(v.getTranslationY())
+                    + " tx=" + fmt1(v.getTranslationX())
+                    + " h=" + v.getHeight() + " w=" + v.getWidth()
+                    + " a=" + fmt2(v.getAlpha())
+                    + " sY=" + fmt2(v.getScaleY())
+                    + " vis=" + v.getVisibility()
+                    + " att=" + v.isAttachedToWindow() + "}";
+        } catch (Throwable t) {
+            return "geomErr";
+        }
+    }
+
+    private static String fmt1(float f) {
+        return Math.round(f * 10f) / 10f + "";
+    }
+
+    private static String fmt2(float f) {
+        return Math.round(f * 100f) / 100f + "";
+    }
+
+    // ==============================================================
     // ④ HUN 顶部留白修复层
     // ==============================================================
 
