@@ -7,6 +7,48 @@
 
 ---
 
+## [2.3.1] - 2027-01-01
+
+本版重点：**媒体通知卡片材质（资源值失配）**。
+
+### 修复 · 媒体通知卡片仍是纯色
+
+主人实测：媒体通知卡片未被玻璃覆盖，仍是纯色卡片。
+
+根因与 v2.3.0 同源 —— 又一处写死的 SystemUI 资源编号在 K20 Pro 上错位：
+
+| 写死值 | 本意 | K20 Pro 上实际指向 |
+|---|---|---|
+| `0x7f08184c` (2131236940) | `notification_heads_up_transparent_bg` | `notification_media_fullaod_item_bg`（**带 solid 色 0x1c1a1a 的实心圆角 shape**）|
+| `0x7f071522` (2131170594) | 媒体圆角半径 dimen | `notification_main_column_padding_top`（0dp → 圆角被抹成直角）|
+| `0x7f081ccd` (2131238093) | `toast_frame_new` | 本机该资源不存在（正确为 `0x7f081cc3`）|
+| `0x7f060bc6/bc7`、`0x7f0c011c/011d` | `notification_element_blend_shade_color_1/2`、`mode_1/2` | `shade_color_2` / `expand_button_pill_color` 等 |
+
+`applyMediaGlassMaterialFull85` 第一步「透明背景打底」用了写死的 `0x7f08184c`，
+本机取到的是带实心色的 shape → 玻璃层下方被涂成深色纯色，观感就是「纯色卡片」。
+
+**修法**（兼容式，解析失败回退旧值）：
+
+- 新增 `ResCompat.transparentRoundBg(...)` / `ResCompat.toastFrameNew(...)`
+  （按名解析 drawable，失败回退旧硬编码值）。
+- `applyMediaGlassMaterialFull85` 的透明背景改按名解析 `notification_heads_up_transparent_bg`。
+- 媒体圆角半径改按名解析 `miui_media_notification_radius`，取不到或值不合理（<=0 / >=400）用 24dp。
+- `toast_frame_new`、`notification_glass_params_normal`（array）、
+  `notification_element_blend_*`（color/integer）全部改按名解析。
+- 所有 `getDrawable(2131236940)` 的调用点（含 `setCustomBackground` 路径）一并改为按名解析。
+
+### 验证（本机，debug）
+
+```
+L16 media glass(material) #6 w=0 h=0
+L37 media glass(material) #1 w=1002 h=509
+L94 blend set (no outline override)
+```
+
+主人实机确认：**玻璃已生效**。
+
+---
+
 ## [2.3.0] - 2027-01-01
 
 本版重点：**跨机型兼容（资源名解析）** + **亮度条玻璃修复** + **清除按钮材质** + **横屏时钟让位**。

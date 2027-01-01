@@ -5438,7 +5438,8 @@ private static void applyToastGlassV142(XposedModule module, View v, ClassLoader
         //    这样 Toast 的玻璃参数与普通通知卡片 **100% 相同**。
         float[] garr = null;
         try {
-            String[] sa = res.getStringArray(2130903246);   // 0x7f0300ce
+            String[] sa = res.getStringArray(ResCompat.resolve(res, "array",
+                    "notification_glass_params_normal", 2130903246));
             if (sa != null && sa.length > 0) {
                 float[] tmp = new float[sa.length];
                 int cnt = 0;
@@ -5930,14 +5931,14 @@ private static void applyToastGlassV142(XposedModule module, View v, ClassLoader
                 //  【为什么不再怕「叠两层」】v9.89b 时期是 ensureToastBlurBg
                 //    和 applyToastWindowGlass 两处都在设背景才冲突；
                 //    现在只有这一处设背景。
-                bgd = v.getResources().getDrawable(2131238093, null);   // 0x7f081ccd toast_frame_new
+                bgd = v.getResources().getDrawable(ResCompat.toastFrameNew(v), null);   // toast_frame_new
             } catch (Throwable tbg) {
                 L.log(5, TAG, tag + " getDrawable toast_frame_new failed: " + tbg);
                 // 退回 SystemUI 的 Resources 再试一次
                 try {
                     Resources sr = getSysuiResources(module, v.getContext());
                     if (sr != null) {
-                        bgd = sr.getDrawable(2131238093, null);
+                        bgd = sr.getDrawable(ResCompat.toastFrameNew(sr), null);
                     }
                 } catch (Throwable tbg2) {
                     L.log(5, TAG, tag + " getDrawable sysui failed: " + tbg2);
@@ -5945,7 +5946,7 @@ private static void applyToastGlassV142(XposedModule module, View v, ClassLoader
                 // 还不行就退回透明圆角 shape（至少圆角对，但会丢 padding）
                 if (bgd == null) {
                     try {
-                        bgd = v.getContext().getDrawable(2131236940);
+                        bgd = v.getContext().getDrawable(ResCompat.transparentRoundBg(v.getContext()));
                         L.log(5, TAG, tag + " fallback to transparent_bg (padding lost)");
                     } catch (Throwable tbg3) {
                         L.log(5, TAG, tag + " all drawables failed: " + tbg3);
@@ -6224,7 +6225,7 @@ private static void applyToastGlassV142(XposedModule module, View v, ClassLoader
                             int tint = (night == android.content.res.Configuration.UI_MODE_NIGHT_YES)
                                     ? 0x14FFFFFF      // 暗色：8% 白，轻提亮
                                     : 0x1AFFFFFF;     // 浅色：v9.88 原版 10% 白
-                            Drawable df = v.getResources().getDrawable(2131238093, null);
+                            Drawable df = v.getResources().getDrawable(ResCompat.toastFrameNew(v), null);
                             if (df != null) {
                                 Drawable dm = df.mutate();
                                 CcHooks.tintDrawableColor(dm, tint, 0);
@@ -6379,10 +6380,17 @@ private static void applyToastGlassV142(XposedModule module, View v, ClassLoader
                         //              colors[i*2], colors[i*2+1])
                         //    → 数组必须是 {颜色, 模式, 颜色, 模式, ...} 交替
                         Resources rr = v.getResources();
-                        int c1 = rr.getColor(2131102662, null);   // 0x7f060bc6 #ff818181
-                        int m1 = rr.getInteger(2131493148);      // 0x7f0c011c 107
-                        int c2 = rr.getColor(2131102663, null);  // 0x7f060bc7 #ffb3ff00
-                        int m2 = rr.getInteger(2131493149);      // 0x7f0c011d 106
+                        // ★ v424：这几个编号在 K20 Pro 上也是错位的
+                        //   （2131102662 → shade_color_2，2131102663 → expand_button_pill_color）。
+                        //   改为按名解析，失败才回退旧值。
+                        int c1 = rr.getColor(ResCompat.resolve(rr, "color",
+                                "notification_element_blend_shade_color_1", 2131102662), null);
+                        int m1 = rr.getInteger(ResCompat.resolve(rr, "integer",
+                                "notification_element_blend_shade_mode_1", 2131493148));
+                        int c2 = rr.getColor(ResCompat.resolve(rr, "color",
+                                "notification_element_blend_shade_color_2", 2131102663), null);
+                        int m2 = rr.getInteger(ResCompat.resolve(rr, "integer",
+                                "notification_element_blend_shade_mode_2", 2131493149));
                         miBlur.getMethod("setMiBackgroundBlendColors$default", View.class, int[].class)
                                 .invoke(null, v, new int[]{c1, m1, c2, m2});
                         L.log(4, TAG, tag + " blend=notification #" + Integer.toHexString(c1) + "/" + m1
@@ -6455,7 +6463,7 @@ private static void applyToastGlassV142(XposedModule module, View v, ClassLoader
             if (hasBlurTag && cur != null) {
                 return;
             }
-            Drawable d = v.getResources().getDrawable(2131238093, null);
+            Drawable d = v.getResources().getDrawable(ResCompat.toastFrameNew(v), null);
             if (d == null) {
                 return;
             }
@@ -6596,7 +6604,7 @@ private static void applyToastGlassV142(XposedModule module, View v, ClassLoader
             Context ctx = bg.getContext();
             miGlass.getMethod("setMiViewMaterialTypeCompat", Integer.TYPE, View.class).invoke(null, 0, bg);
             try {
-                Drawable d = res.getDrawable(2131236940, null);
+                Drawable d = res.getDrawable(ResCompat.transparentRoundBg(res), null);
                 if (d != null) {
                     Method scb = bg.getClass().getMethod("setCustomBackground", Drawable.class);
                     scb.setAccessible(true);
@@ -6606,7 +6614,15 @@ private static void applyToastGlassV142(XposedModule module, View v, ClassLoader
             catch (Throwable t) {
                 L.log(5, TAG, tag + " setCustomBackground failed: " + t);
             }
-            int[] colors = new int[]{res.getColor(2131102658, null), res.getInteger(2131493144), res.getColor(2131102659, null), res.getInteger(2131493145)};
+            int[] colors = new int[]{
+                    res.getColor(ResCompat.resolve(res, "color",
+                            "notification_element_blend_headsUp_color_1", 2131102658), null),
+                    res.getInteger(ResCompat.resolve(res, "integer",
+                            "notification_element_blend_headsUp_mode_1", 2131493144)),
+                    res.getColor(ResCompat.resolve(res, "color",
+                            "notification_element_blend_headsUp_color_2", 2131102659), null),
+                    res.getInteger(ResCompat.resolve(res, "integer",
+                            "notification_element_blend_headsUp_mode_2", 2131493145))};
             try {
                 miBlur.getMethod("setMiViewBlurModeCompat", Integer.TYPE, View.class).invoke(null, 1, bg);
             }
@@ -7291,7 +7307,7 @@ for (View vv : views) {
             Class<?> miGlass = Class.forName(CLS_MI_GLASS, false, cl);
             Context ctx = v.getContext();
             try {
-                Drawable bgd = ctx.getDrawable(2131236940);
+                Drawable bgd = ctx.getDrawable(ResCompat.transparentRoundBg(ctx));
                 if (bgd != null) {
                     v.setBackground(bgd.mutate());
                 }
@@ -7418,12 +7434,23 @@ for (View vv : views) {
                 int bgTint = CcHooks.clampInt(CcHooks.parseInt(CcHooks.getProp("debug.hyperclassic.media_bg_tint", "0").trim(), 0), 0, 100);
                 int bgDark = CcHooks.clampInt(CcHooks.parseInt(CcHooks.getProp("debug.hyperclassic.media_bg_dark", "0").trim(), 0), 0, 100);
                 try {
-                    Drawable bgd = ctx.getDrawable(2131236940);
+                    Drawable bgd = ctx.getDrawable(ResCompat.transparentRoundBg(ctx));
                     if (bgd == null) break block79;
                     bgd = bgd.mutate();
                     float radius = 24.0f * ctx.getResources().getDisplayMetrics().density;
                     try {
-                        radius = ctx.getResources().getDimension(2131170594);
+                        // ★ v424：2131170594 在 K20 Pro 上是
+                        //   dimen/notification_main_column_padding_top（0dp）→ 圆角被抹成直角。
+                        //   改为按名解析；解析不到或值不合理就用 24dp。
+                        Resources rr424 = ctx.getResources();
+                        int rid424 = ResCompat.resolve(rr424, "dimen",
+                                "miui_media_notification_radius", 0);
+                        if (rid424 != 0) {
+                            float rv424 = rr424.getDimension(rid424);
+                            if (rv424 > 0f && rv424 < 400f) {
+                                radius = rv424;
+                            }
+                        }
                     }
                     catch (Throwable throwable) {
                         // empty catch block
@@ -8494,7 +8521,7 @@ for (View vv : views) {
                 }
             }
             try {
-                Drawable bgd = ctx.getDrawable(2131236940);
+                Drawable bgd = ctx.getDrawable(ResCompat.transparentRoundBg(ctx));
                 if (bgd != null) {
                     // ★★★ 2026-11-01 15:20 关键修正：NotificationBackgroundView 必须用 setCustomBackground ★★★
                     //
@@ -8639,7 +8666,8 @@ for (View vv : views) {
                 try {
                     Resources sysuiRes = getSysuiResources(module, v.getContext());
                     if (sysuiRes != null) {
-                        String[] sa = sysuiRes.getStringArray(2130903246);
+                        String[] sa = sysuiRes.getStringArray(ResCompat.resolve(sysuiRes, "array",
+                                "notification_glass_params_normal", 2130903246));
                         if (sa != null && sa.length > 0) {
                             float[] out = new float[sa.length];
                             int cnt = 0;
@@ -9485,8 +9513,7 @@ for (View vv : views) {
                 //   与玻璃形状毫无关系。改为按名字解析：
                 //   标定名是 notification_heads_up_transparent_bg（全圆角透明 shape）。
                 Resources sres = CcHooks.getSysuiResources(module, v.getContext());
-                int glassId = ResCompat.resolve(sres, "drawable",
-                        "notification_heads_up_transparent_bg", 2131236940);
+                int glassId = ResCompat.transparentRoundBg(sres);
                 Drawable glassBg = sres.getDrawable(glassId, null);
                 if (glassBg != null) {
                     v.setBackground(glassBg);
@@ -14778,7 +14805,11 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
     private static float[] loadGlassParamsFromRes(View v) {
         try {
             Resources res = v.getResources();
-            String[] sa = res.getStringArray(2130903246);
+            // ★ v424：按名解析（2130903246 在 K20 Pro 上恰好仍是
+            //   notification_glass_params_normal，但编号体系整体偏移，不能赌）
+            int aid = ResCompat.resolve(res, "array",
+                    "notification_glass_params_normal", 2130903246);
+            String[] sa = res.getStringArray(aid);
             if (sa == null || sa.length == 0) {
                 return null;
             }
@@ -15976,7 +16007,10 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
             //   没有这层透明背景，玻璃会直接渲染在专辑封面图上 → 磨砂观感。
             if (setTransparentBg) {
                 try {
-                    Drawable tb = ctx.getDrawable(0x7f08184c);   // notification_heads_up_transparent_bg
+                    // ★ v424：写死 0x7f08184c 在 K20 Pro 上是
+                    //   notification_media_fullaod_item_bg（带 solid 色的实心 shape）
+                    //   → 媒体卡片被涂成纯色。改为按名解析。
+                    Drawable tb = ctx.getDrawable(ResCompat.transparentRoundBg(ctx));
                     if (tb != null) v.setBackground(tb.mutate());
                 } catch (Throwable ignored) {}
             }
@@ -16605,10 +16639,15 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
             if ("4".equals(mode)) {
                 try {
                     Resources r = v.getResources();
-                    int c1 = r.getColor(2131102661);
-                    int i1 = r.getInteger(2131493148);
-                    int c2 = r.getColor(2131102662);
-                    int i2 = r.getInteger(2131493149);
+                    // ★ v424：按名解析（这几个编号在 K20 Pro 上错位）
+                    int c1 = r.getColor(ResCompat.resolve(r, "color",
+                            "notification_element_blend_shade_color_1", 2131102661));
+                    int i1 = r.getInteger(ResCompat.resolve(r, "integer",
+                            "notification_element_blend_shade_mode_1", 2131493148));
+                    int c2 = r.getColor(ResCompat.resolve(r, "color",
+                            "notification_element_blend_shade_color_2", 2131102662));
+                    int i2 = r.getInteger(ResCompat.resolve(r, "integer",
+                            "notification_element_blend_shade_mode_2", 2131493149));
                     miBlur.getMethod("setMiBackgroundBlendColors", View.class, int[].class, Float.TYPE).invoke(null, v, new int[]{c1, i1, c2, i2}, Float.valueOf(1.0f));
                     log.append(" blend");
                 }

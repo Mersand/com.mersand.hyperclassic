@@ -172,6 +172,51 @@ final class ResCompat {
     /** R.id.qs_footer */
     static final int FALLBACK_QS_FOOTER = 2131429780;           // 0x7f0b0994
 
+    /**
+     * ★ v424：透明圆角 shape 的 drawable。
+     *
+     * 标定名 = notification_heads_up_transparent_bg（全圆角透明 shape）。
+     * 写死值 2131236940 (0x7f08184c) 在 K20 Pro 上指向
+     * notification_media_fullaod_item_bg —— 那是带 solid 色的实心圆角 shape，
+     * 媒体通知卡片一旦用它打底就被涂成纯色（主人实测到的"纯色卡片"）。
+     */
+    static final int FALLBACK_TRANSPARENT_ROUND_BG = 2131236940; // 0x7f08184c
+
+    static int transparentRoundBg(Resources r) {
+        return resolve(r, "drawable", "notification_heads_up_transparent_bg",
+                FALLBACK_TRANSPARENT_ROUND_BG);
+    }
+
+    static int transparentRoundBg(View v) {
+        return resolve(v, "drawable", "notification_heads_up_transparent_bg",
+                FALLBACK_TRANSPARENT_ROUND_BG);
+    }
+
+    static int transparentRoundBg(Context ctx) {
+        return resolve(ctx, "drawable", "notification_heads_up_transparent_bg",
+                FALLBACK_TRANSPARENT_ROUND_BG);
+    }
+
+    /**
+     * ★ v424：toast 的官方背景 drawable（自带 padding + 16dp 圆角）。
+     *
+     * 写死值 2131238093 (0x7f081ccd) 在 K20 Pro 上**不存在**该资源名，
+     * 本机 toast_frame_new = 0x7f081cc3。按名解析失败才回退旧值。
+     */
+    static final int FALLBACK_TOAST_FRAME = 2131238093; // 0x7f081ccd
+
+    static int toastFrameNew(Resources r) {
+        return resolve(r, "drawable", "toast_frame_new", FALLBACK_TOAST_FRAME);
+    }
+
+    static int toastFrameNew(View v) {
+        return resolve(v, "drawable", "toast_frame_new", FALLBACK_TOAST_FRAME);
+    }
+
+    static int toastFrameNew(Context ctx) {
+        return resolve(ctx, "drawable", "toast_frame_new", FALLBACK_TOAST_FRAME);
+    }
+
     static int brightnessSlider(View v) {
         return resolve(v, "id", "brightness_slider", FALLBACK_BRIGHTNESS_SLIDER);
     }
