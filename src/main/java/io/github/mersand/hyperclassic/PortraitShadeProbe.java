@@ -430,7 +430,11 @@ final class PortraitShadeProbe {
         View root = null;
         try {
             root = nssl.getRootView();
-            View tray = root.findViewById(QS_FRAME_ID);
+            // ★ v420：按名字解析 qs_frame / brightness_slider（解析不到回退旧硬编码值）
+            View tray = root.findViewById(ResCompat.resolve(root, "id", "qs_frame", QS_FRAME_ID));
+            if (tray == null) {
+                tray = root.findViewById(QS_FRAME_ID);
+            }
             if (tray != null && tray.getHeight() > 0) {
                 trayBottom = getAbsTop(tray) + tray.getHeight();
             }
@@ -472,7 +476,11 @@ final class PortraitShadeProbe {
         int sliderTop = -1;
         try {
             // 复用上面已解析的 root（避免重复定义）
-            View slider = root == null ? null : root.findViewById(0x7f0b0a4e);
+            View slider = root == null ? null : root.findViewById(ResCompat.resolve(root, "id", "brightness_slider", 0x7f0b0a4e));
+            // ★ v420：本机实测亮度条是 id/brightness_slider(0x7f0b01dd)，写死值 0x7f0b0a4e 指向 id/scrim
+            if (slider == null && root != null) {
+                slider = root.findViewById(0x7f0b0a4e);
+            }
             if (slider != null && slider.getHeight() > 0) {
                 sliderTop = getVisualTop(slider);
             }
@@ -556,13 +564,19 @@ final class PortraitShadeProbe {
      *     getTranslationY() → 真实偏移（几百到几千 px）
      *   主人肉眼看到的位置是 layoutTop + translationY，两者缺一不可。
      */
+    /** ★ v420：NSSL(notification_stack_scroller) 的 id，解析不到回退旧硬编码值。 */
+    private static int nsslIdForStop(View any) {
+        return ResCompat.resolve(any, "id", "notification_stack_scroller", 0x7f0b0877);
+    }
+
     private static int getVisualTop(View v) {
         float top = v.getTop() + v.getTranslationY();
         for (android.view.ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
             View pv = (View) p;
             top += pv.getTop() + pv.getTranslationY();
-            // 到达 NSSL 就停：它的坐标已由 nsslTop 单独记录
-            if (pv.getId() == 0x7f0b0877) break;
+            /* 到达 NSSL 就停：它的坐标已由 nsslTop 单独记录 */
+            // ★ v420：按名字解析的 NSSL id（本机 0x7f0b0876，旧值 0x7f0b0877 指向 id/notification_text）
+            if (pv.getId() == nsslIdForStop(pv)) break;
         }
         return Math.round(top);
     }

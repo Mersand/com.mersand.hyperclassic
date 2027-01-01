@@ -285,8 +285,14 @@ final class SplitClipBoundsFix {
             }
         } catch (Throwable ignored) {
         }
-        // 兜底：用 dumpsys 里观测到的 53
-        return Math.max(0, Math.min(53, nssl.getWidth() / 4));
+        // 兜底：优先按「52dp 量级」由 density 推算（K80 Pro d=3.75 → 约 53px），
+        // 这样换机型（d≠3.75）时兜底值不会偏大/偏小。上限仍是宽度的 1/4。
+        int fallbackPx = 53;
+        try {
+            fallbackPx = Math.round(14f * nssl.getResources().getDisplayMetrics().density);
+        } catch (Throwable ignored) {
+        }
+        return Math.max(0, Math.min(fallbackPx, nssl.getWidth() / 4));
     }
 
     private static Field sidePaddingField;

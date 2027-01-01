@@ -256,10 +256,14 @@ final class SplitStackRefreshBridge {
     }
     private static void snapshot(View v,State s,String phase,Object inter)throws Exception {
         Object ambient=ambientField.get(v),owner=ownerField.get(nsslInj.get(v)),calc=calculator.get(inter);
-        View tray=v.getRootView().findViewById(0x7f0b09a6);
-        // tray is looked up by runtime name below; no hard dependency on a guessed resource id.
+        // ★ v420：按名字解析 qsBackground（托盘 View）。写死值 0x7f0b09a6 在 K20 Pro 上是 id/radio。
+        // 解析不到时再回退旧值，保证标定机型行为不变。
         int id=v.getResources().getIdentifier("qsBackground","id","com.android.systemui");
-        tray=id==0?null:v.getRootView().findViewById(id);
+        View tray=id==0?null:v.getRootView().findViewById(id);
+        if(tray==null) {
+            int bid=ResCompat.resolve(v,"id","quick_settings_background",0x7f0b09a6);
+            tray=v.getRootView().findViewById(bid);
+        }
         emit(v,"snapshot phase="+phase+" generation="+s.generation+" wh="+v.getWidth()+":"+v.getHeight()
                 +" scroll="+read(v,"mOwnScrollY")+" topPadding="+read(ambient,"mTopPadding")
                 +" stackY="+read(ambient,"mStackY")+" bottom="+stackingBottom.getFloat(owner)

@@ -122,7 +122,34 @@ final class SplitClockInject {
     /** 上一次看到的方向，避免每帧重复工作。 */
     private static volatile int lastOrientation = -1;
 
+    /** 官方让位日志只打一次。 */
+    private static volatile boolean officialYieldLogged;
+    /** 官方时钟状态探测日志只打一次。 */
+    private static volatile boolean officialStateLogged;
+
     private SplitClockInject() {
+    }
+
+    /**
+     * ★ v423：找官方的横屏时钟 —— @id/horizontal_date_time。
+     *
+     * 用【资源名解析】而不是写死编号：不同 SystemUI 构建的 id 值不同，
+     * 按名找最稳。找不到就返回 null（此时按原逻辑注入补位）。
+     */
+    private static View findOfficialHorizontalClock(View root) {
+        try {
+            if (root == null) {
+                return null;
+            }
+            int id = ResCompat.resolve(root, "id", "horizontal_date_time", 0);
+            if (id == 0) {
+                return null;
+            }
+            View v = root.getRootView();
+            return v != null ? v.findViewById(id) : root.findViewById(id);
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     static void install(XposedModule module, ClassLoader cl) {
@@ -188,6 +215,32 @@ final class SplitClockInject {
      */
     private static void ensureClock(View qsContent) {
         int ori = orientation(qsContent.getContext());
+
+        // ★★ v423（主人定调）：官方在横屏本来就有自己的时钟时，我们的注入【不安装】。
+        //
+        //   背景：K80 Pro 的横屏官方 @id/horizontal_date_time 是 GONE → 才需要注入补位。
+        //         但另一些机型（如本机 K20 Pro）官方横屏时钟是可见的，
+        //         我们再注入一个 → 两个时钟叠在一起（主人实测到「显示重叠」）。
+        //   ⇒ 正确做法不是去改官方，而是先探官方状态，官方在就主动让位。
+        View official = findOfficialHorizontalClock(qsContent);
+        if (ori == Configuration.ORIENTATION_LANDSCAPE && !officialStateLogged) {
+            officialStateLogged = true;
+            L.always(TAG, "official horizontal_date_time = "
+                    + (official == null ? "null" : ("vis=" + official.getVisibility()
+                    + " " + official.getWidth() + "x" + official.getHeight()
+                    + " cls=" + official.getClass().getSimpleName())));
+        }
+        if (ori == Configuration.ORIENTATION_LANDSCAPE
+                && official != null && official.getVisibility() == View.VISIBLE) {
+            if (injectedClock != null && injectedClock.getParent() != null) {
+                detach();
+            }
+            if (!officialYieldLogged) {
+                officialYieldLogged = true;
+                L.always(TAG, "official horizontal clock is VISIBLE -> skip injection, yield to official");
+            }
+            return;
+        }
 
         // ★ v340：横屏且已挂好 → 只刷新颜色，不做任何布局操作
         if (ori == Configuration.ORIENTATION_LANDSCAPE
@@ -316,6 +369,15 @@ final class SplitClockInject {
 
             parent.addView(wrapper);
             clockHost = wrapper;
+
+            // ★ v421：真正的 setClockMode(2) 必须等 attach 到窗口之后才能成功。
+            final View vClock = clock;
+            clock.post(new Runnable() {
+                public void run() {
+                    applyClockMode(vClock);
+                    refreshClockTint(vClock);
+                }
+            });
 
             int n = injectN++;
             if (n < 6) {
@@ -519,14 +581,13 @@ final class SplitClockInject {
             }
             TextView tv = (TextView) clock;
 
-            // ★ setClockMode(2) = 时间
-            try {
-                Method setMode = clockCls.getMethod("setClockMode", int.class);
-                setMode.setAccessible(true);
-                setMode.invoke(clock, 2);
-            } catch (Throwable t) {
-                error(t);
-            }
+            // ★ v421：setClockMode(2) 之前是「new 完立刻调」，但它是 NPE ——
+            //   日志实证：cause=NullPointerException: ViewParent.getParent() on a null object
+            //   → 本机 MiuiClock.setClockMode 内部要走 getParent()/controller 链路，
+            //     必须等它 attach 到父容器之后才成立。
+            //   否则 mode 永远停在默认的 1(date)，屏幕上就是「11月1日 周五」。
+            //   ⇒ 这里先调一次「尽力而为」，真正的设置在 attach 之后 post 再补一次。
+            applyClockMode(tv);
 
             // ★ setPolicyVisibility(VISIBLE)
             try {
@@ -612,11 +673,28 @@ final class SplitClockInject {
      * 热调：debug.hyperclassic.local.clock_top_margin  单位 px，默认 78
      */
     private static int topMarginPx(Context ctx) {
-        String s = prop("debug.hyperclassic.local.clock_top_margin", "78");
+        // ★ v420：默认值改为「按 density 换算」——
+        //   78px 是在 3200x1440、density=3.75（K80 Pro）上标定的，等价 20.8dp。
+        //   换到 K20 Pro（density=2.75）若继续写死 78px，时钟会被压到托盘外。
+        //   有 prop 时仍优先用 prop（单位 px，热调行为不变）。
+        String s = prop("debug.hyperclassic.local.clock_top_margin", "");
         try {
-            return Integer.parseInt(s.trim());
+            if (s != null && s.length() > 0) {
+                return Integer.parseInt(s.trim());
+            }
         } catch (Throwable t) {
-            return 78;
+            // fallthrough
+        }
+        return Math.round(20.8f * density(ctx, 3.75f));
+    }
+
+    /** 取 density，取不到用给定的默认值（K80 Pro 的 3.75）。 */
+    private static float density(Context ctx, float def) {
+        try {
+            float d = ctx.getResources().getDisplayMetrics().density;
+            return d > 0f ? d : def;
+        } catch (Throwable t) {
+            return def;
         }
     }
 
@@ -635,12 +713,16 @@ final class SplitClockInject {
      * 热调：debug.hyperclassic.local.clock_pad_start  单位 px，默认 15
      */
     private static int padStartPx(Context ctx) {
-        String s = prop("debug.hyperclassic.local.clock_pad_start", "15");
+        // ★ v420：默认值按 dp 换算（15px @3.75 ≈ 4dp）——有 prop 仍优先用 prop 的 px 值
+        String s = prop("debug.hyperclassic.local.clock_pad_start", "");
         try {
-            return Integer.parseInt(s.trim());
+            if (s != null && s.length() > 0) {
+                return Integer.parseInt(s.trim());
+            }
         } catch (Throwable t) {
-            return dp(ctx, 4);
+            // fallthrough
         }
+        return dp(ctx, 4);
     }
 
     private static boolean runtime() {
@@ -664,9 +746,34 @@ final class SplitClockInject {
         }
     }
 
+    /**
+     * ★ v421：把注入的时钟切到「时间」模式。
+     *
+     * 本机实证：MiuiClock.setClockMode(int) 在未 attach 时会抛
+     * NullPointerException（ViewParent.getParent() on a null object），
+     * 于是 mode 停在默认的日期模式。所以只能在 attach 之后调用。
+     */
+    private static void applyClockMode(View clock) {
+        try {
+            if (clock == null) {
+                return;
+            }
+            Class<?> clockCls = clock.getClass();
+            Method setMode = clockCls.getMethod("setClockMode", int.class);
+            setMode.setAccessible(true);
+            setMode.invoke(clock, 2);
+            L.always(TAG, "setClockMode(2) ok attached=" + clock.isAttachedToWindow());
+        } catch (Throwable t) {
+            error(t);
+        }
+    }
+
     private static void error(Throwable t) {
         if (errors++ < 5) {
-            L.always(TAG, "error: " + t);
+            // ★ v421：之前只打 InvocationTargetException 的类名，看不到真正原因。
+            //   反射调用抛出的异常真正原因在 getCause() 里，必须一起打出来。
+            Throwable c = t.getCause();
+            L.always(TAG, "error: " + t + (c != null ? " cause=" + c : ""));
         }
     }
 }

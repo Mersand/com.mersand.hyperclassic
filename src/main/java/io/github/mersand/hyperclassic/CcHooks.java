@@ -232,6 +232,98 @@ public final class CcHooks {
     // ★ v1.0.3j：陈旧绑定重绑的防递归闸（ThreadLocal，重绑调用自身 hook 时直接放行）
     private static final ThreadLocal<Boolean> REBIND_GUARD = new ThreadLocal<Boolean>();
     private static final int TAG_BRIGHTNESS_SLIDER = 2131689474;
+
+    // ★ v420（res_compat）：SystemUI 的资源 ID 编号随构建整体偏移，写死值只在
+    //   标定机型（K80 Pro）成立。下面三个 helper 一律「按名字解析 → 失败回退旧值」，
+    //   老机型行为与 v2.2.0 完全一致，其它机型也能拿到正确的 View。
+    //   实测（K20 Pro / HyperOS 4）：brightness_slider=0x7f0b01dd、qs_content=0x7f0b097b、
+    //   qs_footer=0x7f0b0988，而写死的值分别指向 id/snap、id/qs_expand_indicator、id/qs_icon_tag。
+    private static int idBrightnessSlider(View v) {
+        return ResCompat.resolve(v, "id", "brightness_slider", ID_BRIGHTNESS_SLIDER);
+    }
+
+    private static int idQsContent(View v) {
+        return ResCompat.resolve(v, "id", "qs_content", ID_QS_CONTENT);
+    }
+
+    private static int idQsFooter(View v) {
+        return ResCompat.resolve(v, "id", "qs_footer", ID_QS_FOOTER);
+    }
+
+    /**
+     * ★ v420：找亮度条内部的 SeekBar/ProgressBar。
+     *
+     * 不同 SystemUI 构建里，BrightnessSliderView 的「内层滑块」id 不一样：
+     *   · K80 Pro（写死值的来源）：内层 id = brightness_slider (2131430146)
+     *   · K20 Pro（实测）：外框 BrightnessSliderView 自己才是 brightness_slider，
+     *     内层是 id/slider (0x7f0b0af6, RelativeToggleSeekBar)
+     *
+     * 因此按「名字解析 → 旧值 → 递归找 ProgressBar 子类」三级回退，
+     * 保证任何编号体系下都能拿到真正的滑块。
+     */
+    private static View findSliderProgress(View slider) {
+        if (slider == null) {
+            return null;
+        }
+        if (slider instanceof ProgressBar) {
+            return slider;                       // 已经是滑块本身
+        }
+        // ① 名字解析的 brightness_slider（找不到会回退旧硬编码值）
+        // ★ v421 关键：本机上 BrightnessSliderView **自己**的 id 就是 brightness_slider，
+        //   View.findViewById 会返回 this → 直接短路、拿不到内层 SeekBar。
+        //   所以必须跳过 self。
+        try {
+            View f = slider.findViewById(idBrightnessSlider(slider));
+            if (f != null && f != slider) {
+                return f;
+            }
+        } catch (Throwable ignored) {
+        }
+        // ② 名字 slider（本机实测：RelativeToggleSeekBar 0x7f0b0af6）
+        try {
+            int sid = ResCompat.resolve(slider, "id", "slider", 0);
+            if (sid != 0) {
+                View f = slider.findViewById(sid);
+                if (f != null && f != slider) {
+                    return f;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        // ③ 结构兜底：递归找第一个 ProgressBar 后代
+        return findProgressBarChild(slider, 0);
+    }
+
+    private static View findProgressBarChild(View v, int depth) {
+        if (v == null || depth > 3) {
+            return null;
+        }
+        if (v instanceof ProgressBar && depth > 0) {
+            return v;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup)v;
+            for (int i = 0; i < vg.getChildCount(); ++i) {
+                View r = findProgressBarChild(vg.getChildAt(i), depth + 1);
+                if (r != null) {
+                    return r;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 亮度条查找：先按名解析的 id，再回退旧硬编码值（两者都试，防漏）。 */
+    private static View findBrightnessSlider(View root) {
+        if (root == null) {
+            return null;
+        }
+        View v = root.findViewById(idBrightnessSlider(root));
+        if (v == null && ID_BRIGHTNESS_SLIDER != idBrightnessSlider(root)) {
+            v = root.findViewById(ID_BRIGHTNESS_SLIDER);
+        }
+        return v;
+    }
     private static final AtomicInteger SLIDER_PROBE_COUNT = new AtomicInteger();
     private static final Map<Class<?>, Boolean> NOTIF_CLASS_CACHE = Collections.synchronizedMap(new WeakHashMap());
     private static final AtomicInteger NOTIF_ICON_FIX_COUNT = new AtomicInteger();
@@ -9388,7 +9480,14 @@ for (View vv : views) {
                 // empty catch block
             }
             try {
-                Drawable glassBg = CcHooks.getSysuiResources(module, v.getContext()).getDrawable(2131236940, null);
+                // ★ v422：2131236940 是 K80 Pro 上标定的编号。
+                //   本机资源表里它指向 drawable/notification_media_fullaod_item_bg，
+                //   与玻璃形状毫无关系。改为按名字解析：
+                //   标定名是 notification_heads_up_transparent_bg（全圆角透明 shape）。
+                Resources sres = CcHooks.getSysuiResources(module, v.getContext());
+                int glassId = ResCompat.resolve(sres, "drawable",
+                        "notification_heads_up_transparent_bg", 2131236940);
+                Drawable glassBg = sres.getDrawable(glassId, null);
                 if (glassBg != null) {
                     v.setBackground(glassBg);
                 }
@@ -9472,7 +9571,12 @@ for (View vv : views) {
                 applyReflectiveGlass(module, v, sysuiCl, "L5 dismiss RG", -1f);
             }
             // 旧的亮度条配方（保留，默认关闭）
-            if (urOn("ur_dismiss")) {
+            // ★ v422：注释写着「默认关闭」，但 urOn() 的默认值是 "1" —— 于是它在
+            //   applyDismissGlass 之后无条件执行，把刚挂好的官方玻璃又抹成
+            //   bg=#0DFFFFFF / blur=0 的灰片（日志实证：L5 dismiss UR UR applied ...
+            //   blur=0 bg=#0DFFFFFF，紧跟在 Dismiss glass applied 之后）。
+            //   与当年 Toast 三套配方互相覆盖是同一类病。此处改为「显式置 1 才跑」。
+            if ("1".equals(getProp("debug.hyperclassic.ur_dismiss", "0").trim())) {
                 applySliderRecipeFromProps(module, v, sysuiCl, "L5 dismiss UR", -1f);
             }
             return true;
@@ -12672,8 +12776,11 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
             Drawable thumb;
             View found;
             View real = slider;
-            if (!(slider instanceof SeekBar) && (found = slider.findViewById(2131430146)) != null) {
-                real = found;
+            if (!(slider instanceof SeekBar)) {
+                View found2 = findSliderProgress(slider);
+                if (found2 != null) {
+                    real = found2;
+                }
             }
             if (!(real instanceof ProgressBar)) {
                 return;
@@ -14219,7 +14326,13 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
                     if ("1".equals(CcHooks.getProp("debug.hyperclassic.id_probe", "0").trim()) && CcHooks.isQsTarget(cls0) && (pn = IDPROBE_COUNT.incrementAndGet()) <= 80) {
                         L.log(4, TAG, String.format("L19 idProbe %s id=0x%08X", cls0, id2));
                     }
-                    if (id2 != 2131429767 && id2 != 2131430146) {
+                    // ★ v420：按名字解析的 id 与旧硬编码值「都认」——两种编号体系都能命中。
+                    Object cobj = chain.getThisObject();
+                    View cview = cobj instanceof View ? (View)cobj : null;
+                    final int wantSliderId = idBrightnessSlider(cview);
+                    final int wantQsId = idQsContent(cview);
+                    if (id2 != wantQsId && id2 != wantSliderId
+                            && id2 != 2131429767 && id2 != 2131430146) {
                         return result;
                     }
                     Object vObj = chain.getThisObject();
@@ -14235,7 +14348,7 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
                         return result;
                     }
                     done.put(v, Boolean.TRUE);
-                    if (id2 == 2131429767) {
+                    if (id2 == wantQsId || id2 == 2131429767) {
                         Object arr;
                         int[] nArray;
                         boolean night = CcHooks.isNightMode(v);
@@ -14395,11 +14508,11 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
                             if (mode > 0) {
                                 View slider;
                                 CcHooks.applyQSTray(module, tray, mode, setPassWindowBlur, setBgBlurMode, setViewBlurMode, setBgBlurRadius, setBlendColors, setGlass, setMaterialType, fGlassParams);
-                                View footer = tray.getRootView().findViewById(2131429780);
+                                View footer = tray.getRootView().findViewById(idQsFooter(tray));
                                 if (footer != null) {
                                     CcHooks.transparentPanelBg(footer);
                                 }
-                                if ((slider = tray.getRootView().findViewById(2131430146)) != null) {
+                                if ((slider = findBrightnessSlider(tray.getRootView())) != null) {
                                     boolean ok = CcHooks.transparentSliderTrack(slider);
                                     CcHooks.applySliderMaterial(module, slider, mode);
                                     CcHooks.installSliderGuard(module, slider, mode);
@@ -14504,11 +14617,11 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
                 L.log(4, TAG, "L19 re-apply night=" + CcHooks.isNightMode(tray));
                 CcHooks.applyQSTray(module, tray, mode, setPassWindowBlur, setBgBlurMode, setViewBlurMode, setBgBlurRadius, setBlendColors, setGlass, setMaterialType, fGlassParams);
             }
-            View footer = rootView.findViewById(2131429780);
+            View footer = rootView.findViewById(idQsFooter(rootView));
             if (footer != null) {
                 CcHooks.transparentPanelBg(footer);
             }
-            if ((slider = rootView.findViewById(2131430146)) != null) {
+            if ((slider = findBrightnessSlider(rootView)) != null) {
                 CcHooks.transparentSliderTrack(slider);
                 int m2 = CcHooks.parseIntSafe(CcHooks.getProp("debug.hyperclassic.qs_material", "2"), 1);
                 CcHooks.applySliderMaterial(module, slider, m2);
@@ -14615,14 +14728,16 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
 
     private static View findTrayByWalking(View start, XposedModule module) {
         ViewParent p;
-        View v = start.findViewById(2131429767);
+        // ★ v420：按名字解析的 qs_content（解析不到回退旧硬编码值）
+        final int qsId = idQsContent(start);
+        View v = start.findViewById(qsId);
         if (v != null) {
             return v;
         }
         View cur = start;
         for (int i = 0; i < 8 && cur != null && (p = cur.getParent()) instanceof View; ++i) {
             View pv = (View)p;
-            View f = pv.findViewById(2131429767);
+            View f = pv.findViewById(qsId);
             if (f != null) {
                 return f;
             }
@@ -15255,8 +15370,11 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
             Drawable progLayer;
             View found;
             View real = slider;
-            if (!(slider instanceof SeekBar) && (found = slider.findViewById(2131430146)) != null) {
-                real = found;
+            if (!(slider instanceof SeekBar)) {
+                View found3 = findSliderProgress(slider);
+                if (found3 != null) {
+                    real = found3;
+                }
             }
             Drawable pd = null;
             if (real instanceof ProgressBar) {
@@ -15304,8 +15422,11 @@ Class<?> gdCls = cl.loadClass("android.graphics.drawable.GradientDrawable");
                 try {
                     View f;
                     View rv = slider;
-                    if (!(rv instanceof SeekBar) && (f = rv.findViewById(2131430146)) != null) {
-                        rv = f;
+                    if (!(rv instanceof SeekBar)) {
+                        View f2 = findSliderProgress(rv);
+                        if (f2 != null) {
+                            rv = f2;
+                        }
                     }
                     if (rv instanceof ProgressBar) {
                         ProgressBar pb2 = (ProgressBar)rv;

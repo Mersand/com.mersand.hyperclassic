@@ -7,6 +7,81 @@
 
 ---
 
+## [2.3.0] - 2027-01-01
+
+本版重点：**跨机型兼容（资源名解析）** + **亮度条玻璃修复** + **清除按钮材质** + **横屏时钟让位**。
+
+### 新增 · 跨机型资源兼容层（ResCompat）
+
+v2.2.0 及更早版本把 SystemUI 的 View id / drawable id 全部**写死为整数**，
+这些数值是在 Redmi K80 Pro（3200×1440 / density 600）的 MiuiSystemUI.apk 上标定的。
+换机型（例如 Redmi K20 Pro，1080×2340 / density 440）时资源表整体偏移，
+同一个数字会指向完全不同的控件：
+
+| 写死值 | K80 Pro 含义 | K20 Pro 上实际指向 |
+|---|---|---|
+| `0x7f0b0b02` | `id/brightness_slider` | `id/snap` |
+| `0x7f0b0987` | `id/qs_content` | `id/qs_expand_indicator` |
+| `0x7f0b0999` | `id/qs_frame` | `id/quadInOut` |
+| `0x7f0b0877` | `id/notification_stack_scroller` | `id/notification_text` |
+| `0x7f0b0866` | `id/notification_dismiss_view` | `id/notification_focus_overlay` |
+| `0x7f0b0ad3` | `id/shared_notification_container` | `id/showHome` |
+| `0x7f08184c`（drawable）| `notification_heads_up_transparent_bg` | `notification_media_fullaod_item_bg` |
+
+新增 `ResCompat`：以**资源名**为准，`Resources.getIdentifier(name, type, "com.android.systemui")`
+解析成功就用解析值，解析失败**回退到原硬编码值**（结果按 `type|name` 缓存）。
+
+- 兼容式改法：标定机型行为与 v2.2.0 完全一致，其它机型也能拿到正确的 View。
+- 一键回滚：`debug.hyperclassic.res_compat=0` → 全部退回旧硬编码值。
+
+涉及的调用点：`CcHooks`（亮度条 / qs_content / qs_footer）、`SplitLayoutBridge`
+（qs_frame / notification_stack_scroller / qs_header_view / normal_notification_header_view /
+notification_dismiss_view / shade_header_container）、`SplitTopAlignBridge`、
+`SplitStackRefreshBridge`、`SplitRotationReset`、`PortraitShadeProbe`。
+
+### 修复 · 亮度条未盖玻璃
+
+- `findSliderProgress` 三级回退：按名 `brightness_slider` → 按名 `slider`
+  （本机为 `RelativeToggleSeekBar`）→ 递归找第一个 `ProgressBar` 后代。
+- **关键坑**：本机上 `BrightnessSliderView` **自己**的 id 就是 `brightness_slider`，
+  `View.findViewById` 会返回 `this` → 直接短路、拿不到内层 SeekBar，
+  导致界面日志一直是 `brightness track NOT FOUND cls=BrightnessSliderView`。
+  现在查找时会跳过 self，取到真正的滑块后再挂材质。
+
+### 修复 · 清除按钮没有玻璃材质
+
+- 旧的「亮度条配方」(`ur_dismiss`) 注释写着「默认关闭」，但 `urOn()` 默认值是 `1`，
+  于是它在 `applyDismissGlass` 之后无条件执行，把刚挂好的官方玻璃又抹成
+  `bg=#0DFFFFFF / blur=0` 的灰片（与当年 Toast 三套配方互相覆盖是同一类病）。
+  改为**显式置 1 才跑**，默认关闭。
+- `applyDismissGlass` 里的 `getDrawable(2131236940)` 改为按名解析
+  `notification_heads_up_transparent_bg`，失败才回退旧值。
+
+### 修复 · 横屏时钟（注入让位官方）
+
+- **主人定调**：官方横屏本来就有自己的时钟时，我们的注入**不安装**。
+  K80 Pro 的横屏官方 `@id/horizontal_date_time` 是 `GONE` → 才需要注入补位；
+  而其它机型官方横屏时钟可见，再注入一个 → 两个时钟叠在一起（显示重叠）。
+- 先按名解析 `@id/horizontal_date_time` 探官方状态：`VISIBLE` → 主动 `detach()`
+  我们注入的实例并让位，日志打 `official horizontal clock is VISIBLE -> skip injection,
+  yield to official`；拿不到官方实例时才走原注入逻辑。
+- 顺带修掉注入路径上的一个真因：`MiuiClock.setClockMode(2)` 必须在 attach 之后调用，
+  否则抛 `NullPointerException: ViewParent.getParent() on a null object`，
+  mode 停在默认的 `1(date)` → 屏幕上显示「11月1日 周五」而不是时间。
+  现在改为 attach 后 `post()` 再设一次，并把异常 cause 打进日志。
+
+### 修复 · 像素标定不再写死
+
+- `SplitClockInject`：`topMargin` 默认值由 `78px`（K80 Pro @3.75）改为
+  `20.8dp × density`；`padStart` 由 `15px` 改为 `4dp`。有 prop 时仍优先用 prop 的 px。
+- `SplitClipBoundsFix`：`sidePadding` 兜底由固定 `53` 改为按 density 推算（上限仍为宽度 1/4）。
+
+### 说明
+
+- 上述修改均为**兼容式**：新增按名解析，失败回退旧值，不删除原有逻辑。
+
+---
+
 ## [2.2.0] - 2026-12-02
 
 本版重点：**QS 磁贴图标染色链路全面修复** + **draw guard 功耗优化** + **前端精简**。

@@ -176,7 +176,11 @@ final class SplitTopAlignBridge {
         if (cached != null && cached.isAttachedToWindow()) return cached;
         View c = resolveContainer(qsc);
         if (c == null) return null;
-        View stack = c.getRootView().findViewById(0x7f0b0877);
+        View rootv = c.getRootView();
+        // ★ v420：按名字解析 notification_stack_scroller；解析不到回退旧硬编码值
+        int stackId = ResCompat.resolve(rootv, "id", "notification_stack_scroller", 0x7f0b0877);
+        View stack = rootv.findViewById(stackId);
+        if (stack == null && stackId != 0x7f0b0877) stack = rootv.findViewById(0x7f0b0877);
         if (stack == null) return null;
         cachedStack = new WeakReference<>(stack);
         return stack;

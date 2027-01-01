@@ -2521,7 +2521,12 @@ final class SplitRotationReset {
         }
     }
     /** notification_shade 里的 shared_notification_container id。 */
+    // ★ v420：资源编号随构建偏移，本机实测 0x7f0b0ac7（写死值 0x7f0b0ad3 指向 id/showHome）。
+    //   一律按名解析 → 失败回退旧值。
     private static final int ID_SNC = 0x7f0b0ad3;
+    private static int sncId(View root) {
+        return ResCompat.resolve(root, "id", "shared_notification_container", ID_SNC);
+    }
 
 
     /**
@@ -2584,7 +2589,7 @@ final class SplitRotationReset {
             if (root == null) {
                 return;
             }
-            View snc = root.findViewById(ID_SNC);
+            View snc = root.findViewById(sncId(root));
             if (snc == null) {
                 if (n < 6) L.always(TAG, "restoreSnc " + phase + ": SNC not found");
                 return;

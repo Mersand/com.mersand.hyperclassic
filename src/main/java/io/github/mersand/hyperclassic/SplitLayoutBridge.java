@@ -52,6 +52,28 @@ final class SplitLayoutBridge {
     /** shade_header_container：v290 新增，用于修「状态栏位置居中」。 */
     private static final int SHADE_HEADER=0x7f0b0ac8;
 
+    // ★ v420（res_compat）：SystemUI 的资源编号随构建整体偏移，
+    //   下面 6 个写死值只在标定机型（K80 Pro）成立。
+    //   实测对照（K20 Pro / HyperOS 4）：
+    //     qs_frame=0x7f0b098d、notification_stack_scroller=0x7f0b0876、
+    //     qs_header_view=0x7f0b0991、normal_notification_header_view=0x7f0b0857、
+    //     notification_dismiss_view=0x7f0b0865、shade_header_container=0x7f0b0abc
+    //   全部按「资源名解析 → 失败回退旧值」取值：标定机型行为不变，其它机型也能拿到正确 View。
+    private static int qsFrameId(View r) { return ResCompat.resolve(r, "id", "qs_frame", QS_FRAME); }
+    private static int nsslId(View r) { return ResCompat.resolve(r, "id", "notification_stack_scroller", NSSL); }
+    private static int qsHeaderId(View r) { return ResCompat.resolve(r, "id", "qs_header_view", QS_HEADER); }
+    private static int notifHeaderId(View r) { return ResCompat.resolve(r, "id", "normal_notification_header_view", NOTIF_HEADER); }
+    private static int dismissId(View r) { return ResCompat.resolve(r, "id", "notification_dismiss_view", DISMISS); }
+    private static int shadeHeaderId(View r) { return ResCompat.resolve(r, "id", "shade_header_container", SHADE_HEADER); }
+
+    /** 取 View：先按名解析的 id，找不到再退旧硬编码值（两套编号都试一遍）。 */
+    private static View findAny(View root, int resolvedId, int legacyId) {
+        if (root == null) return null;
+        View v = root.findViewById(resolvedId);
+        if (v == null && legacyId != resolvedId) v = root.findViewById(legacyId);
+        return v;
+    }
+
     private static final Map<View, LayoutSnapshot> ORIGINAL = new WeakHashMap<>();
     /** ★ v358：clipChildren / clipToPadding 的原始值（横屏写入后必须能在竖屏复原）。 */
     private static final Map<View, boolean[]> CLIP_STATE = new WeakHashMap<>();
@@ -121,7 +143,7 @@ final class SplitLayoutBridge {
                     .setExceptionMode(XposedInterface.ExceptionMode.DEFAULT).intercept(chain -> {
                         // Restore OUR full LP first: official updateOrientation only updates a subset.
                         View r=root.get();
-                        View button=r==null?null:r.findViewById(DISMISS);
+                        View button=r==null?null:findAny(r, dismissId(r), DISMISS);
                         if(button!=null)restoreOne(button);
                         Object result=chain.proceed();
                         try { apply(); } catch(Throwable t) { error(t); }
@@ -172,7 +194,7 @@ final class SplitLayoutBridge {
                                     // 没有可清除通知时按钮本来就该消失，尊重官方判定。
                                     boolean hasClearable = clearable!=null && self!=null
                                             && Boolean.TRUE.equals(clearable.get(self));
-                                    View button=r.findViewById(DISMISS);
+                                    View button=findAny(r, dismissId(r), DISMISS);
                                     if(hasClearable && button!=null && button.getVisibility()!=View.VISIBLE) {
                                         button.setVisibility(View.VISIBLE);
                                         button.setClickable(true);
@@ -254,7 +276,7 @@ final class SplitLayoutBridge {
                                 }
                                 View rootView = (View) self;
                                 android.view.MotionEvent ev = (android.view.MotionEvent) arg;
-                                View btn = rootView.findViewById(DISMISS);
+                                View btn = findAny(rootView, dismissId(rootView), DISMISS);
                                 if (btn == null || btn.getVisibility() != View.VISIBLE
                                         || !btn.isClickable()) {
                                     return chain.proceed();
@@ -345,8 +367,10 @@ final class SplitLayoutBridge {
         if(container==null)return;
         View r=container.getRootView();
         if(root.get()!=r || qsFrame.get()==null || nssl.get()==null) {
-            root=new WeakReference<>(r);qsFrame=new WeakReference<>(r.findViewById(QS_FRAME));
-            nssl=new WeakReference<>(r.findViewById(NSSL));
+            root=new WeakReference<>(r);
+            // ★ v420：按名字解析（解析不到回退旧硬编码值）
+            qsFrame=new WeakReference<>(findAny(r, qsFrameId(r), QS_FRAME));
+            nssl=new WeakReference<>(findAny(r, nsslId(r), NSSL));
         }
         if(watchedRoot.get()!=r) {
             watchedRoot=new WeakReference<>(r);
@@ -445,12 +469,12 @@ final class SplitLayoutBridge {
                     ||frame.getResources().getConfiguration().orientation!=2
                     ||stack.getResources().getConfiguration().orientation!=2)return;
 
-            header(r.findViewById(QS_HEADER),frame);
-            header(r.findViewById(NOTIF_HEADER),frame);
+            header(findAny(r, qsHeaderId(r), QS_HEADER),frame);
+            header(findAny(r, notifHeaderId(r), NOTIF_HEADER),frame);
 
             // ---- v290 新增：把 shade_header_container 从整屏宽收窄到 QS 半屏 ----
             // 否则它内部的顺屏状态栏内容按整屏宽度居中 → 视觉上「状态栏还在中间」。
-            View shadeHeader=r.findViewById(SHADE_HEADER);
+            View shadeHeader=findAny(r, shadeHeaderId(r), SHADE_HEADER);
             if(shadeHeader!=null && shadeHeader.getLayoutParams() instanceof FrameLayout.LayoutParams) {
                 FrameLayout.LayoutParams hp=(FrameLayout.LayoutParams)shadeHeader.getLayoutParams();
                 save(shadeHeader,hp);
@@ -468,7 +492,7 @@ final class SplitLayoutBridge {
                 }
             }
 
-            View button=r.findViewById(DISMISS);
+            View button=findAny(r, dismissId(r), DISMISS);
             if(button!=null && button.getParent() instanceof View
                     && button.getLayoutParams() instanceof FrameLayout.LayoutParams) {
                 View parent=(View)button.getParent();
@@ -536,7 +560,7 @@ final class SplitLayoutBridge {
                         setClip((android.view.ViewGroup)parent,true);
                     }
                 }
-                View shadeHeaderForClip=r.findViewById(SHADE_HEADER);
+                View shadeHeaderForClip=findAny(r, shadeHeaderId(r), SHADE_HEADER);
                 if(shadeHeaderForClip instanceof android.view.ViewGroup) {
                     setClip((android.view.ViewGroup)shadeHeaderForClip,true);
                 }
