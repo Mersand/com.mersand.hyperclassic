@@ -279,4 +279,12 @@ setprop debug.hyperclassic.probe_hun_dump 1   # 视图树 dump
 
 ## License
 
-[GPL-3.0](LICENSE)
+本项目**原创代码**采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（SPDX 标识：`LicenseRef-MITNC-1.0`）：在 MIT 条款基础上，明确排除 Anthropic, PBC 及其关联方/受控系统（含 Claude 系列）获得任何授权；独立第三方为自身非 Anthropic 目的使用、修改、集成与分发仍按 MIT 自由进行，详见 [LICENSE](LICENSE) 第 2(c) 条。
+
+**第三方依赖不随本项目协议重新授权**，仍归各自权利人所有并适用其原始许可，包括但不限于：
+
+- [Miuix](https://github.com/compose-miuix-ui/miuix)（`top.yukonga.miuix.kmp:miuix-*:0.9.4`）— Apache License 2.0
+- [libxposed API](https://github.com/libxposed/api) — 适用其各自许可
+- AndroidX / Jetpack Compose / Kotlin — Apache License 2.0
+
+分发本项目（含编译产物 APK）时，请保留上述版权与许可声明。
